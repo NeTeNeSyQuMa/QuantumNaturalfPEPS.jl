@@ -21,50 +21,24 @@ struct GaussianAmplitudeCache
     amplitude::ComplexF64
 end
 
-"""
-    SlaterLogGradientCache
-
-A struct to cache intermediate results for efficient gradient calculations in Slater determinant states.
-
-# Fields
-- `dΓs::Vector{Matrix{ComplexF64}}`: A vector of matrices containing the derivatives of the covariance matrix Γ with respect to each variational parameter ηᵢ, defined as dΓᵢ = ∂ηᵢ Γ.
-
-"""
-struct SlaterLogGradientCache
-    dΓs::Vector{Matrix{ComplexF64}}
-end
+# For every parameter ηᵢ the nonzero entries (row, column, value) of ∂H_BdG/∂ηᵢ (see `_hamiltonian_derivatives`)
+const HamiltonianDerivatives = Vector{Vector{Tuple{Int,Int,ComplexF64}}}
 
 """
     GaussianLogGradientCache
 
-Data for the log-derivatives `Oⱼ,ᵢ = 0.25 Tr(G ∂ηᵢΓ)` of the amplitudes (see `get_Ok`) without the dense
-`∂ηᵢΓ` of `SlaterLogGradientCache` (one 2N×2N matrix per parameter).
-
-`∂ηᵢΓ` solves `[H_maj, ∂ηᵢΓ] = -[∂ηᵢH_maj, Γ]`, i.e. `∂ηᵢΓ = Uh ((Uh' Cᵢ Uh) .* invden) Uh'` with
-`Cᵢ = [∂ηᵢH_maj, Γ]` (see `build_slater_loggradient_cache`). This map is linear in `∂ηᵢH_maj`, so its adjoint
-moves the sample-dependent `G` to the other side once per sample:
-```
-    Tr(G ∂ηᵢΓ) = Σ_kl Y[l,k] (∂ηᵢH_maj)[k,l],   Y = Γ V - V Γ,   V = Uh transpose(transpose(Uh' G Uh) .* invden) Uh'
-```
-which costs a few O(N³) products per sample plus a sum over the few nonzero entries of each `∂ηᵢH_maj`,
-instead of one O(N³) solve per parameter.
+Data for the log-derivatives of the amplitudes (see `get_Ok` and `quasiparticle_log_gradient`).
 
 # Fields
-- `Uh::Matrix{ComplexF64}`, `invden::Matrix{ComplexF64}`: eigenvectors of `i·H_maj` and the inverse eigenvalue differences, zero on degenerate pairs (as in `build_slater_loggradient_cache`)
-- `dH_ptr::Vector{Int}`, `dH_rows::Vector{Int}`, `dH_cols::Vector{Int}`, `dH_vals::Vector{Float64}`: the nonzero entries of `∂ηᵢH_maj`, those of parameter `i` at `dH_ptr[i]:dH_ptr[i+1]-1`
-- `is_pure::Bool`: whether `Γ² = -I/4`
-- `Γinv::Union{Nothing,Matrix{ComplexF64}}`: `Γ⁻¹` of a mixed state (`nothing` for a pure one)
+- `quasiparticles`: The operators `Σ_m (u[m] f†_m + v[m] f_m)` that create a quasiparticle on the state, as columns `(u, v)` (`2N × N`). For a quasiparticle that the state contains already, this is the operator that removes it.
+- `energies::Vector{Float64}`: The energies that these operators add, negative if they remove a quasiparticle.
+- `hamiltonian_derivatives::HamiltonianDerivatives`: For every parameter `ηᵢ` the nonzero entries `(row, column, value)` of `∂H_BdG/∂ηᵢ` (see `_hamiltonian_derivatives`).
 
 """
 struct GaussianLogGradientCache
-    Uh::Matrix{ComplexF64}
-    invden::Matrix{ComplexF64}
-    dH_ptr::Vector{Int}
-    dH_rows::Vector{Int}
-    dH_cols::Vector{Int}
-    dH_vals::Vector{Float64}
-    is_pure::Bool
-    Γinv::Union{Nothing,Matrix{ComplexF64}}
+    quasiparticles::Union{Matrix{Float64},Matrix{ComplexF64}}
+    energies::Vector{Float64}
+    hamiltonian_derivatives::HamiltonianDerivatives
 end
 
 """
@@ -73,28 +47,16 @@ end
 A struct to store the connection information for the nonzero matrix elements of a quadratic Hamiltonian in the occupation number basis.
 
 # Fields
-- `a::Int`: the first index of the connected pair
-- `b::Int`: the second index of the connected pair
-- `coeff::Union{ComplexF64, Float64}`: the coefficient `coeff_{a->b}` of the connection, i.e. the matrix element of the Hamiltonian corresponding to the connection.
+- `t::Union{ComplexF64, Float64}`: the hopping `T[i, j]` between the modes `i <= j`, or the on-site term for `i == j`.
+- `Δ::Union{ComplexF64, Float64}`: the pairing `D[i, j]`.
+
+The pair `(i, j)` is the key of the dictionary that `get_Slater_Ek_terms` returns.
 
 """
 struct SlaterConnection
-    a::Int
-    b::Int
     t::Union{ComplexF64, Float64}
     Δ::Union{ComplexF64, Float64}
 end
-
-"""
-    OccupationProjectorCache
-
-A struct to cache the occupation projector matrix M for a given occupation configuration.
-This is used to save allocations
-"""
-mutable struct OccupationProjectorCache
-    M_j::Matrix{Float64}
-end
-OccupationProjectorCache(N::Integer) = OccupationProjectorCache(zeros(Float64, 2N, 2N))
 
 """
     GaussianState
@@ -103,18 +65,22 @@ A struct representing a fermionic Gaussian state, defined by its covariance matr
 The struct also includes the variational parameters η used to construct H_BdG.
 
 # Fields
-- `Γ::Matrix{ComplexF64}`: The covariance matrix of the Gaussian state in the Majorana basis (qq-ordered).
+- `Γ::Matrix{Float64}`: The covariance matrix of the Gaussian state in the Majorana basis (qq-ordered).
 - `H_BdG_func::Function`: The function to construct the Bogoliubov-de Gennes Hamiltonian matrix in the Dirac basis (qp-ordered) that defines the Gaussian state. **Important: This function must follow the column-major order as ITensors uses column-major order.**
 - `η::AbstractVector{<:Number}`: The vector of variational parameters used to construct H_BdG, which can be optimized during the training process.
 - `N::Int`: The number of sites.
 - `parity_sector::Int`: The parity sector of the state, which can be either 0 (even) or 1 (odd).
-- `occ_ref::Vector{Int}`: The quasiparticle occupation reference, which is important for selecting the correct Bogoliubov vacuum.
-                        It is constructed from the combination of the `parity_sector` and the `target_state`.
+- `target_state::Int`: Which state of the sector: the lowest one (0), the first excited one (1) and so on.
+- `target_Sz::Union{Nothing,Real}`: The magnetization of the state, or `nothing` if it is not fixed.
+- `n_flavours::Int`: The number of parton flavours per lattice site.
+- `occ_ref::Vector{Int}`: The occupation (0 or 1) of every quasiparticle, which `select_quasiparticles` picks from `parity_sector`, `target_state` and `target_Sz`.
+- `cache_gradients::Bool`: Whether the data for the log-derivatives are built.
 - `loggrad_cache::Union{Nothing,GaussianLogGradientCache}`: The data for the log-derivatives of the amplitudes with respect to the variational parameters (`nothing` if `cache_gradients=false`).
+- `amplitude_cache::GaussianAmplitudeCache`: The amplitudes relative to a reference configuration.
 
 """
 mutable struct GaussianState <: AbstractTrialState
-    Γ::Matrix{ComplexF64} # covariance matrix in the Majorana basis
+    Γ::Matrix{Float64} # covariance matrix in the Majorana basis
     H_BdG_func::Function # function to construct the Bogoliubov-de Gennes Hamiltonian matrix in the Dirac basis (qp-ordered)
     η::AbstractVector{<:Number} # MF parameters
     N::Int # number of sites
@@ -137,30 +103,8 @@ mutable struct GaussianState <: AbstractTrialState
         n_flavours::Int=1,
         cache_gradients::Bool=true,
     )
-        parity_sector in (0, 1) || throw(ArgumentError(
-            "parity_sector must be 0 (even) or 1 (odd), got $parity_sector",
-        ))
-        n_flavours >= 1 || throw(ArgumentError(
-            "n_flavours must be positive, got $n_flavours",
-        ))
-        N % n_flavours == 0 || throw(ArgumentError(
-            "N=$N modes is not divisible by n_flavours=$n_flavours",
-        ))
-        H_BdG = H_BdG_func(η, N)
-        Γ, occ_ref = get_Γ_from_H_BdG(
-            H_BdG,
-            parity_sector;
-            target_state,
-            target_Sz,
-            n_flavours,
-        )
-        loggrad_cache = cache_gradients ?
-            build_gaussian_loggradient_cache(H_BdG_func, η, N, H_BdG, Γ) : nothing
-        amplitude_cache = build_amplitude_cache(
-            H_BdG,
-            parity_sector,
-            occ_ref;
-            n_flavours,
+        Γ, occ_ref, loggrad_cache, amplitude_cache = build_gaussian_state_data(
+            H_BdG_func, η, N, cache_gradients, nothing, parity_sector; target_state, target_Sz, n_flavours,
         )
         new(
             Γ,
@@ -193,8 +137,8 @@ This assumes one mode per site, i.e. `n_flavours = 1`.
 GaussianState(H_BdG_func::Function, Lx::Int, Ly::Int; kwargs...) =
     GaussianState((η, _) -> H_BdG_func(η, Lx, Ly), Lx * Ly; kwargs...)
 
-getParity(GS::GaussianState) = Int(sign(real(pfaffian(2 * GS.Γ)))) == 1 ? 0 : 1
-getParity(Γ::AbstractMatrix) = Int(sign(real(pfaffian(2 * Γ)))) == 1 ? 0 : 1
+getParity(GS::GaussianState) = getParity(GS.Γ)
+getParity(Γ::AbstractMatrix{<:Real}) = pfaffian(2 * Γ) > 0 ? 0 : 1
 Parameters(GS::GaussianState) = GS.η
 
 # Gaussian (Pfaffian) amplitudes ⟨s|ψ⟩ are complex in general, so a joint PEPS×Gaussian wavefunction is complex even when the PEPS is real.
@@ -204,26 +148,31 @@ Base.eltype(::GaussianState) = ComplexF64
     write!(GS::GaussianState, η::AbstractVector{<:Number})
 
 Updates the variational parameters `η` of the Gaussian state `GS` and recompute the covariance matrix `Γ` and the log-gradient data accordingly.
+Real parameters stay real and complex ones stay complex (see `parameters_like`).
 
 """
 function write!(GS::GaussianState, η::AbstractVector{<:Number})
+    η = parameters_like(GS.η, η)
+    # the derivatives of H_BdG do not depend on η (see `build_H_BdG_derivatives`): they are computed once
+    derivatives = isnothing(GS.loggrad_cache) ? nothing : GS.loggrad_cache.hamiltonian_derivatives
+    GS.Γ, GS.occ_ref, GS.loggrad_cache, GS.amplitude_cache = build_gaussian_state_data(
+        GS.H_BdG_func, η, GS.N, GS.cache_gradients, derivatives, GS.parity_sector; GS.target_state, GS.target_Sz, GS.n_flavours,
+    )
     GS.η = η
-    H_BdG = GS.H_BdG_func(η, GS.N)
-    GS.Γ, GS.occ_ref = get_Γ_from_H_BdG(
-        H_BdG,
-        GS.parity_sector;
-        target_state=GS.target_state,
-        target_Sz=GS.target_Sz,
-        n_flavours=GS.n_flavours,
-    )
-    GS.loggrad_cache = GS.cache_gradients ?
-        build_gaussian_loggradient_cache(GS.H_BdG_func, η, GS.N, H_BdG, GS.Γ) : nothing
-    GS.amplitude_cache = build_amplitude_cache(
-        H_BdG,
-        GS.parity_sector,
-        GS.occ_ref;
-        n_flavours=GS.n_flavours,
-    )
+    return nothing
+end
+
+# Everything that a GaussianState computes from its parameters η, with a single diagonalization of H_BdG.
+# `derivatives` are the nonzero entries of ∂H_BdG/∂ηᵢ, or `nothing` if they are not known yet.
+function build_gaussian_state_data(H_BdG_func, η, N, cache_gradients, derivatives, parity_sector; kwargs...)
+    quasiparticles, energies, occ_ref = select_quasiparticles(H_BdG_func(η, N), parity_sector; kwargs...)
+    Γ = _covariance_matrix(quasiparticles)
+    amplitude_cache = build_amplitude_cache(conj(quasiparticles), Γ) # their adjoints give zero on the state
+    @assert mod(sum(amplitude_cache.reference), 2) == parity_sector "The reference configuration does not have the parity of the state."
+    cache_gradients || return Γ, occ_ref, nothing, amplitude_cache
+
+    isnothing(derivatives) && (derivatives = _hamiltonian_derivatives(H_BdG_func, η, N))
+    return Γ, occ_ref, GaussianLogGradientCache(quasiparticles, energies, derivatives), amplitude_cache
 end
 
 ###########################################################################################################
@@ -234,8 +183,8 @@ end
 Function that builds a general mean-field Bogoliubov-de Gennes Hamiltonian matrix with nearest-neighbor (NN) hopping and pairing terms.
 The overall number of mean-field parameters is maximal, so we have:
 - `Lx * Ly` parameters for the chemical potential μ at each site
-- `Lx * (Ly - 1)` hopping / pairing in x direction
-- `Ly * (Lx - 1)` hopping / pairing in y direction
+- `Ly * (Lx - 1)` hopping / pairing in x direction
+- `Lx * (Ly - 1)` hopping / pairing in y direction
 
 In total this gives us `5 * Lx * Ly - 2 * (Lx + Ly)` parameters, which is the maximal number of parameters for a quadratic Hamiltonian with only NN terms on a 2D lattice.
 
@@ -255,45 +204,14 @@ The ordering of the sites is as follows and follows the column-major ordering of
                 3 -- 6 -- 9
 ```
 
+This is `build_general_H_BdG_2D_NN_fixed_Sz` with one flavour.
+
 # Returns
-- `H_BdG::Hermitian`: The Bogoliubov-de Gennes Hamiltonian matrix `H_BdG = [T D; D' -T']`
+- `H_BdG::Hermitian`: The Bogoliubov-de Gennes Hamiltonian matrix `H_BdG = [T D; D' -Tᵀ]`
 
 """
-function build_general_H_BdG_2D_NN(η::AbstractVector{<:Number}, Lx::Int, Ly::Int)
-    N = Lx * Ly
-
-    @assert length(η) == get_max_num_MF_params_NN(Lx, Ly) "Length of η ($(length(η))) must be equal to the maximal number of mean-field parameters ($(get_max_num_MF_params(Lx, Ly))) for the given lattice size for this constructor"
-
-    μs = η[1:N]
-    hopping_x = η[N + 1 : N + Ly * (Lx - 1)]
-    hopping_y = η[N + Ly * (Lx - 1) + 1 : N + Ly * (Lx - 1) + Lx * (Ly - 1)]
-    pairing_x = η[N + Ly * (Lx - 1) + Lx * (Ly - 1) + 1 : N + Ly * (Lx - 1) + Lx * (Ly - 1) + Ly * (Lx - 1)]
-    pairing_y = η[N + Ly * (Lx - 1) + Lx * (Ly - 1) + Ly * (Lx - 1) + 1 : end]
-
-    # Remove the boundary-crossing terms (every L-th bond)
-    hopping_x = [((i % Lx == 0) ? 0.0 : hopping_x[i - div(i, Lx)]) for i in 1:(N-1)]
-    pairing_x = [((i % Lx == 0) ? 0.0 : pairing_x[i - div(i, Lx)]) for i in 1:(N-1)]
-
-    # Constructing T and D blocks
-    T = diagm(
-        0 => μs,
-        1 => hopping_x,
-        Lx => hopping_y,
-        -1 => conj.(hopping_x),
-        -Lx => conj.(hopping_y)
-    )
-
-    D = diagm(
-        1 => -pairing_x,
-        Lx => -pairing_y,
-        -1 => pairing_x,
-        -Lx => pairing_y
-    )
-
-    H_BdG = Matrix{eltype(η)}([T D; D' -transpose(T)])
-    return Hermitian(H_BdG)
-end
-build_general_H_BdG_2D_NN(η::AbstractVector{<:Number}, N::Int) = build_general_H_BdG_2D_NN(η::AbstractVector{<:Number}, Int(sqrt(N)), Int(sqrt(N)))
+build_general_H_BdG_2D_NN(η::AbstractVector{<:Number}, Lx::Int, Ly::Int) = build_general_H_BdG_2D_NN_fixed_Sz(η, Lx, Ly, 1)
+build_general_H_BdG_2D_NN(η::AbstractVector{<:Number}, N::Int) = build_general_H_BdG_2D_NN(η, Int(sqrt(N)), Int(sqrt(N)))
 
 """
     build_general_H_BdG_2D_NN_fixed_Sz(η, Lx, Ly, n_flavours)
@@ -319,7 +237,7 @@ Example (spin-1/2 system):
 - `H_BdG::Hermitian`: `[T D; D' -Tᵀ]`, with size `(2N, 2N)` and `N = n_flavours * Lx * Ly`.
 
 # Note
-This only makes sure that the Sz sector is preserved, which sector you land in is decided in `get_Γ_from_H_BdG`.
+This only makes sure that the Sz sector is preserved, which sector you land in is decided in `select_quasiparticles`.
 """
 function build_general_H_BdG_2D_NN_fixed_Sz(η::AbstractVector{<:Number}, Lx::Int, Ly::Int, n_flavours::Int)
     N = n_flavours * Lx * Ly
@@ -353,7 +271,7 @@ function build_general_H_BdG_2D_NN_fixed_Sz(η::AbstractVector{<:Number}, Lx::In
             start of the x-hopping (o_hx) or x-pairing (o_px) block in η
     =#
     xband(o) = [let i = parton_site(p, n_flavours)
-                    i % Lx == 0 ? 0 : η[o + (xbond(i) - 1) * n_flavours + parton_flavour(p, n_flavours)]
+                    i % Lx == 0 ? zero(eltype(η)) : η[o + (xbond(i) - 1) * n_flavours + parton_flavour(p, n_flavours)]
                 end
                 for p in 1:(N - n_flavours)]
     yband(o) = [ η[o + p] for p in 1:(N - n_flavours*Lx) ]
@@ -404,7 +322,7 @@ function build_general_H_BdG_2D_NN_fixed_Sz(η::AbstractVector{<:Number}, Lx::In
     H_BdG = Matrix{eltype(η)}([T D; D' -transpose(T)])
     return Hermitian(H_BdG)
 end
-build_general_H_BdG_2D_NN_fixed_Sz(η::AbstractVector{<:Number}, N::Int, n_flavours::Int) = build_general_H_BdG_2D_NN_fixed_Sz(η::AbstractVector{<:Number}, Int(sqrt(N)), Int(sqrt(N)), n_flavours)
+build_general_H_BdG_2D_NN_fixed_Sz(η::AbstractVector{<:Number}, N::Int, n_flavours::Int) = build_general_H_BdG_2D_NN_fixed_Sz(η, Int(sqrt(N)), Int(sqrt(N)), n_flavours)
 
 parton_site(m::Int, n_flavours::Int) = (m - 1) ÷ n_flavours + 1 # original site index of a parton mode
 parton_flavour(m::Int, n_flavours::Int) = mod1(m, n_flavours)   # flavour index of a parton mode (1..n_flavours)
@@ -454,8 +372,7 @@ differences against `H(0)` and need no AD:
 
     ∂H/∂Re ηₐ = H(eₐ) - H(0),   ∂H/∂Im ηₐ = H(i·eₐ) - H(0),
 
-and for complex `η` the returned matrix is the Wirtinger derivative `∂H/∂ηₐ = ½(∂H/∂Re ηₐ - i ∂H/∂Im ηₐ)`,
-matching what the previous Zygote-based implementation returned.
+and for complex `η` the returned matrix is the Wirtinger derivative `∂H/∂ηₐ = ½(∂H/∂Re ηₐ - i ∂H/∂Im ηₐ)`.
 
 """
 function build_H_BdG_derivatives(H_BdG_func::Function, η::AbstractVector{<:Number}, N::Int)
@@ -479,42 +396,21 @@ function build_H_BdG_derivatives(H_BdG_func::Function, η::AbstractVector{<:Numb
     return dHs
 end
 
-function build_H_BdG_derivatives(GS::GaussianState)
-    return build_H_BdG_derivatives(GS.H_BdG_func, GS.η, GS.N)
-end
-
-"""
-    to_occ_dict(occ_string::Vector{Int})
-
-Convert a vector of occupation numbers (0 or 1) into a dictionary mapping site indices to occupation numbers.
-
-For example, `occ_string = [0, 1, 0]` would be converted to `Dict(1 => 0, 2 => 1, 3 => 0)`.
-
-"""
-function to_occ_dict(occ_string::Vector{Int})
-    occ_dict = Dict{Int, Int}()
-    for i in 1:length(occ_string)
-        occ_dict[i] = occ_string[i]
-    end
-    return occ_dict
-end
-
 """
     get_prob(GS::GaussianState, occ_dict::Dict{Int, Int})
 
 Calculate the probability of observing a specific occupation configuration `occ_dict` in the Gaussian state `GS`.
 
-The probability is computed using the covariance matrix `Γ` and the occupation projector matrix `M` corresponding to the specified occupation configuration.
+The probability is computed using the covariance matrix `Γ` and the occupation projector matrix `M` corresponding to the specified occupation configuration (see `build_occ_projector_matrix`).
 
 The formula uses Eq. (20) from Bravyi (https://arxiv.org/abs/quant-ph/0404180):
 
 (TODO: Add our future paper maybe)
 
 ```
-P(s) = |<Ψ(s)|Ψ(s)>|² = <Ψ| P̂ |Ψ> = Tr(ρ * P̂)
-     = (0.5^N_measured) * sqrt(abs(det(Γ * 2 * M - I)))
+P(s_A) = <Ψ| P̂ |Ψ> = Tr(ρ * P̂) = sqrt(abs(det(Γ_AA + M_AA / 2)))
 ```
-where `P̂` is the occupation projector defined by `occ_dict`.
+where `P̂` is the occupation projector defined by `occ_dict` and `A` are the Majorana modes of its sites.
 
 # Keyword Arguments
 - `GS::GaussianState`: The Gaussian state for which to compute the probability.
@@ -526,10 +422,9 @@ where `P̂` is the occupation projector defined by `occ_dict`.
 
 """
 function get_prob(GS::GaussianState, occ_dict::Dict{Int, Int})
-    N_sites = size(GS.Γ, 1) ÷ 2
-    N_measured = length(occ_dict) # Number of sites actually projected
-    M = build_occ_projector_matrix(occ_dict, N_sites)
-    return _get_prob_from_projector_matrix!(GS, M, N_measured)
+    measured_modes = [mode for site in keys(occ_dict) for mode in (2site - 1, 2site)]
+    M = build_occ_projector_matrix(Dict(enumerate(values(occ_dict))), length(occ_dict))
+    return sqrt(abs(det(GS.Γ[measured_modes, measured_modes] .+ M ./ 2)))
 end
 
 """
@@ -543,45 +438,7 @@ end
 - `Float64`: The full probability amplitude `P(s1,s2,...,sN)`, where `(s1,s2,...,sN)` is the occupation configuration of all `N` sites.
 
 """
-function get_prob(GS::GaussianState, occ_string::Vector{Int})
-    return get_prob(GS, to_occ_dict(occ_string))
-end
-
-"""
-    Returns: (0.5^N_measured) * sqrt(abs(det(Γ * 2 * M - I)))
-"""
-function _get_prob_from_projector_matrix!(GS::GaussianState, M::AbstractMatrix, N_measured::Int)
-    A = similar(GS.Γ)
-
-    # This computes A = Γ * 2 * M - I efficiently
-    mul!(A, GS.Γ, M)
-    @inbounds for idx in eachindex(A)
-        A[idx] *= 2
-    end
-    @inbounds for i in axes(A, 1)
-        A[i, i] -= 1
-    end
-    return (0.5^N_measured) * sqrt(abs(det(A)))
-end
-
-"""
-    get_prob(GS::GaussianState, occ_string::Vector{Int}, n_measured::Int)
-
-Returns the probability of observing the occupation configuration specified by `occ_string` for the first `n_measured` sites in the Gaussian state `GS`.
-This is used for sequential sampling, where one measures sites one by one and conditions on the previously measured sites.
-
-"""
-function get_prob(GS::GaussianState, occ_string::Vector{Int}, n_measured::Int)
-    N_sites = size(GS.Γ, 1) ÷ 2
-    @assert 0 <= n_measured <= N_sites
-
-    M_j = zeros(Float64, 2N_sites, 2N_sites)
-    build_occ_projector_matrix!(M_j, occ_string, n_measured)
-    return _get_prob_from_projector_matrix!(GS, M_j, n_measured)
-end
-function get_prob!(GS::GaussianState, M_cache::OccupationProjectorCache, n_measured::Int)
-    return _get_prob_from_projector_matrix!(GS, M_cache.M_j, n_measured)
-end
+get_prob(GS::GaussianState, occ_string::Vector{Int}) = get_prob(GS, Dict(enumerate(occ_string)))
 
 """
     GaussianSchurSamplingCache(GS::GaussianState; order=1:GS.N)
@@ -600,7 +457,7 @@ differ from the joint ones of `get_prob` only by the common factor `P(s_A)`, so 
 are the same.
 """
 mutable struct GaussianSchurSamplingCache
-    covariance::Matrix{ComplexF64} # modes in sampling order; the unmeasured block is conditioned on the measured sites
+    covariance::Matrix{Float64} # modes in sampling order; the unmeasured block is conditioned on the measured sites
     sites::Vector{Int}             # sampling order
     measured::Int                  # number of sites measured so far
 end
@@ -618,7 +475,7 @@ function GaussianSchurSamplingCache(
         modes[2position - 1] = 2site - 1
         modes[2position] = 2site
     end
-    return GaussianSchurSamplingCache(Matrix{ComplexF64}(GS.Γ[modes, modes]), sites, 0)
+    return GaussianSchurSamplingCache(GS.Γ[modes, modes], sites, 0)
 end
 
 next_site(cache::GaussianSchurSamplingCache) = cache.sites[cache.measured + 1]
@@ -691,8 +548,8 @@ where `s_j = 1 - 2*n_j` and `n_j` is the occupation number for site `j`. The res
 
 Note: This is already in the Majorana basis and uses the convention:
 ```
-c_j  = 1/2 (γ_2j-1 + iγ_2j)
-c†_j = 1/2 (γ_2j-1 - iγ_2j)
+c_j  = 1/2 (γ_2j-1 - iγ_2j)
+c†_j = 1/2 (γ_2j-1 + iγ_2j)
 ```
 where `γ_2j-1` and `γ_2j` are the Majorana operators corresponding to site `j`.
 
@@ -707,28 +564,6 @@ function build_occ_projector_matrix(occ_dict::Dict{Int, Int}, N::Int)
         M_j[row + 1, row] = -s_j
     end
 
-    return M_j
-end
-
-"""
-    build_occ_projector_matrix!(M_j::AbstractMatrix, occ_string::AbstractVector{Int}, n_measured::Int)
-
-Builds the occupation projector matrix M in-place for the first `n_measured` sites based on the occupation configuration specified in `occ_string`.
-This is used for sequential sampling, where one measures sites one by one and conditions on the previously measured sites.
-"""
-function build_occ_projector_matrix!(M_j::AbstractMatrix, occ_string::AbstractVector{Int}, n_measured::Int)
-    fill!(M_j, 0)
-    @inbounds for site_colmajor in 1:n_measured
-        set_occ_projector_block!(M_j, site_colmajor, occ_string[site_colmajor])
-    end
-    return M_j
-end
-
-function set_occ_projector_block!(M_j::AbstractMatrix, site_colmajor::Int, n_j::Int)
-    s_j = 1 - 2*n_j
-    row = 2*site_colmajor - 1
-    M_j[row, row + 1] = s_j
-    M_j[row + 1, row] = -s_j
     return M_j
 end
 
@@ -810,55 +645,46 @@ function _include_signs(Z::AbstractMatrix, modes::AbstractVector{Bool})
     return signs .* (Z .- transpose(Z)) ./ 2 .* transpose(signs)
 end
 
-trial_amplitude_cache(GS::GaussianState, sample) =
-    length(sample) == GS.N ? change_reference(GS.amplitude_cache, vec(sample)) : GS
-# function get_amplitude(H_BdG::Hermitian, occ_string::Vector{Int})
-#     return get_amplitude(build_amplitude_cache(H_BdG), occ_string)
-# end
+trial_amplitude_cache(GS::GaussianState, sample) = change_reference(GS.amplitude_cache, vec(sample))
 
 """
-    build_amplitude_cache(H_BdG::Hermitian, parity, occ_ref; n_flavours=1)
+    build_amplitude_cache(annihilators, Γ)
 
 Builds the `GaussianAmplitudeCache` for `get_amplitude(cache::GaussianAmplitudeCache, occ_string)`.
 
 The reference configuration is built mode by mode: every mode takes its more likely occupation, given the occupations of
-the modes before it. Every factor of its probability is at least 1/2, so its amplitude is never zero.
+the modes before it. Every factor of its probability is at least 1/2, so its amplitude is never zero. It has the parity
+of the state.
 
-The operators `Σ_m (A[m] a_m + B[m] a†_m)` that give zero on the state are the columns of `A` and `B`. Applied to the
+The columns `(a, b)` of `annihilators` are the operators `Σ_m (a[m] f_m + b[m] f†_m)` that give zero on the state, and `Γ`
+is its covariance matrix. Written as `Σ_m (A[m] a_m + B[m] a†_m)`, they are the columns of `A` and `B`. Applied to the
 exponential form of the state they give `Z = B A⁻¹`, and `|⟨r|ψ⟩|² = |det A|`. The phase of the state is free: `⟨r|ψ⟩ > 0`.
 """
-function build_amplitude_cache(
-    H_BdG::Hermitian,
-    parity::Int,
-    occ_ref::Vector{Int};
-    n_flavours::Int=1,
-)
-    E, M = bogoliubov(H_BdG; n_flavours)
-    M = align_bogoliubov_to_Sz(H_BdG, E, M, n_flavours)
-    N = size(H_BdG, 1) ÷ 2
-
-    conditional_state = GaussianSchurSamplingCache(get_Γ_from_bogoliubov(M, occ_ref), collect(1:N), 0)
+function build_amplitude_cache(annihilators::AbstractMatrix, Γ::AbstractMatrix{<:Real})
+    N = size(annihilators, 2)
+    conditional_state = GaussianSchurSamplingCache(copy(Γ), collect(1:N), 0)
     reference = map(1:N) do _
         occupation = argmax(gaussian_conditional_probabilities(conditional_state)) - 1
         condition_gaussian!(conditional_state, occupation)
         return occupation
     end
-    @assert mod(sum(reference), 2) == parity "The reference configuration does not have the parity of the state."
-
-    # the operators that give zero on the state, selected from M based on the reference (Gaussian) state
-    annihilators = conj.(M[:, [occ_ref[k] == 1 ? N + k : k for k in 1:N]])
     f, f_dagger = annihilators[1:N, :], annihilators[N+1:2N, :]
     occupied = reference .== 1
     A = ifelse.(occupied, f_dagger, f)
     B = ifelse.(occupied, f, f_dagger)
     return GaussianAmplitudeCache(reference, _include_signs(B / A, occupied), exp(logabsdet(A)[1] / 2))
 end
-build_amplitude_cache(GS::GaussianState) = build_amplitude_cache(
-    GS.H_BdG_func(GS.η, GS.N),
-    GS.parity_sector,
-    GS.occ_ref;
-    n_flavours=GS.n_flavours,
-)
+
+# The overlap ⟨a|b⟩ of two Gaussian states with its phase. Relative to a common reference configuration both states are
+# exponentials with the matrices A and B, and ⟨a|b⟩ is conj(⟨r|a⟩) ⟨r|b⟩ Σ_F conj(Pf A[F,F]) Pf B[F,F] over all sets F of
+# modes. This sum is one Pfaffian. The result is 0 if |b⟩ has (almost) no weight on the reference configuration of |a⟩.
+function gaussian_overlap(a::GaussianAmplitudeCache, b::GaussianAmplitudeCache)
+    b = change_reference(b, a.reference)
+    b.reference == a.reference || return zero(ComplexF64)
+    n = length(a.reference)
+    sign = iseven(n * (n - 1) ÷ 2) ? 1 : -1
+    return sign * conj(a.amplitude) * b.amplitude * pfaffian([conj(a.Z) I(n); -I(n) -b.Z])
+end
 
 """
     get_Slater_Ek_terms(H_BdG::Hermitian)
@@ -887,216 +713,135 @@ function get_Slater_Ek_terms(H_BdG::Hermitian)
 
         # Recall t_ij = t_ji* and Δ_ij = -Δ_ji
         if !iszero(t) || !iszero(Δ)
-            connections[(i, j)] = SlaterConnection(i, j, t, Δ)
+            connections[(i, j)] = SlaterConnection(t, Δ)
         end
     end
 
     return connections
 end
 
-"""
-    build_slater_loggradient_cache(
-        GS::GaussianState;
-        dH_dη=nothing,
-        N::Int;
-        parity_sector::Int=0,
-        target_state::Int=0
-    )
-
-
-Computes and stores dΓ which is used for the analytic gradient of the log-amplitude:
-
-```
-    Oⱼ,ᵢ(η) = ∂η ln(Sⱼ(η)) = 0.25 * Tr[Fⱼ⁻¹ Γ⁻¹ (∂ηᵢ Γ) Γ⁻¹]
-```
-where `Fⱼ = Mⱼ - Γ⁻¹` and `Mⱼ` is the matrix for the occupation projector to the configuration `j`.
-
-# Steps:
-
-1. Get `dΓ`:
-    - As for fermionic Gaussian states ( ground and thermal states of fermionic quadratic Hamiltonians ), the covariance matrix `Γ` commutes with the Hamiltonian -> `[H, Γ] = 0`, we can use this property to derive an equation for `dΓ`:
-    ```
-        dη [H, Γ] = [dH, Γ] + [H, dΓ] = 0
-        => [H, dΓ] = -[dH, Γ]
-    ```
-    - This is a Sylvester equation of the form `A X + X B + C = 0` with `A = H`, `B = -H`, `C = -[dH, Γ]` and `X = dΓ`, which can be solved efficiently with `LinearAlgebra.sylvester`.
-"""
-function build_slater_loggradient_cache(
-    H_BdG_func::Function,
-    η::AbstractVector{<:Number},
-    N::Int;
-    parity_sector::Int=0,
-    target_state::Int=0,
-    target_Sz::Union{Nothing,Real}=nothing,
-    n_flavours::Int=1,
-)
-    H = Matrix(H_BdG_func(η, N))
-    # as Γ is in the Majorana basis (qq), we need to transform H to the same basis
-    H_maj = transform_H_to_majorana_qq(H)
-    dim = size(H_maj, 1)
-    Γ, _ = get_Γ_from_H_BdG(
-        Hermitian(H),
-        parity_sector;
-        target_state,
-        target_Sz,
-        n_flavours,
-    )
-
-    dHs = build_H_BdG_derivatives(H_BdG_func, η, N)
-    dΓs = Vector{Matrix{ComplexF64}}(undef, length(dHs))
-    # =========================================================================
-    # Solve the commutator equation [H, dΓ] = -[dH, Γ] for dΓ = ∂η Γ.
-    #
-    # `H_maj` is real antisymmetric, so `i·H_maj` is Hermitian with real single-particle energies `μ`
-    # and a unitary eigenbasis `Uh`: H_maj = Uh·diag(-iμ)·Uh'. In that basis the equation decouples,
-    #     (λa - λb) dΓ'_ab = -C'_ab ,   λ = -iμ ,  C = [dH, Γ] ,
-    # so dΓ'_ab = -C'_ab / (λa - λb) wherever λa ≠ λb. Where μa = μb (a degenerate subspace — in
-    # particular the zero modes) the operator has a kernel and dΓ is undetermined at first order. We take
-    # the minimum-norm (pseudo-inverse) solution and set those components to zero. The previous code
-    # instead divided by a tiny `reg`, which amplified numerical noise in the degenerate block into huge
-    # spurious mean-field gradients (~1e3) that froze the natural-gradient optimization at zero-mode
-    # points. `deg_tol` adapts to the spectral scale (cf. `zero_mode_threshold`) instead of being a
-    # hardcoded absolute number: it sits well above the eigensolver's resolution of a degenerate `μ`
-    # cluster and well below any physical gap.
-    # =========================================================================
-
-    Fh = _eigen_robust(Hermitian(im .* Matrix(H_maj)))
-    μ = Fh.values; Uh = Fh.vectors
-    deg_tol = 1e-7 * max(maximum(abs, μ), one(eltype(μ)))
-    invden = ComplexF64[abs(μ[a] - μ[b]) > deg_tol ? 1 / (im * (μ[a] - μ[b])) : 0
-                        for a in 1:dim, b in 1:dim]
-
-    # OLD Version
-    # I_dim = Matrix{ComplexF64}(I, dim, dim)
-    # # Optional regularization near gap closings: H dΓ - dΓ (H + reg) + C = 0 to make it more robust
-    # reg = 1e-10
-    # B = -H_maj + reg .* I_dim
-
-    for a in eachindex(dHs)
-        dH_maj = transform_H_to_majorana_qq(Matrix(dHs[a]))
-        C = dH_maj * Γ - Γ * dH_maj                    # [dH, Γ]
-        # dΓ = LinearAlgebra.sylvester(H_maj, B, C)
-        dΓ = Uh * ((Uh' * C * Uh) .* invden) * Uh'     # min-norm solution of [H_maj, dΓ] = -C
-        dΓ = 0.5 .* (dΓ .- transpose(dΓ))              # enforce exact skew-symmetry: Γᵀ = -Γ
-        dΓ[abs.(dΓ) .< 1e-14] .= 0.0
-        dΓs[a] = dΓ
+# For every parameter ηᵢ the nonzero entries (row, column, value) of the derivative ∂H_BdG/∂ηᵢ of a Hamiltonian of `N`
+# modes. The Hamiltonian is affine in η (see `build_H_BdG_derivatives`), so the derivatives do not depend on η: they are
+# built once for a state, one parameter at a time, and only their few nonzero entries are kept.
+# A complex ηᵢ counts as two real parameters, because the Hermitian Hamiltonian contains ηᵢ and conj(ηᵢ): first come the
+# derivatives with respect to the real parts of all parameters, then those with respect to their imaginary parts.
+# Every derivative must be a BdG matrix itself. Σᵢ η[i] K[i] with Hermitian K[i] is one for real parameters only, because
+# Hermitian(im * K[i]) is none: such a builder is refused for complex parameters.
+function _hamiltonian_derivatives(H_BdG_func::Function, η::AbstractVector{<:Number}, N::Int)
+    directions = eltype(η) <: Real ? (1,) : (1, im)
+    parameters = zeros(eltype(η), length(η))
+    H_at_zero = Matrix(H_BdG_func(parameters, N))
+    swapped = [N+1:2N; 1:N] # particles and holes exchanged: a BdG matrix is H = -conj(H[swapped, swapped])
+    derivatives = map([(i, direction) for direction in directions for i in eachindex(η)]) do (i, direction)
+        parameters[i] = direction # the real or imaginary part of ηᵢ is 1, all other parameters are zero
+        dH = Matrix(H_BdG_func(parameters, N)) .- H_at_zero
+        parameters[i] = 0
+        defect = maximum(abs, dH .+ conj.(dH[swapped, swapped]))
+        defect <= residual_tol(dH) || throw(ArgumentError(
+            "the derivative of H_BdG with respect to the $(direction == 1 ? "real" : "imaginary") part of parameter $i is not of " *
+            "the form [T D; D' -Tᵀ] (deviation $defect). A Hermitian builder for complex parameters is K + K' with " *
+            "K = Σᵢ η[i] * K[i], and every K[i] of the form [T D; E -Tᵀ] with antisymmetric D and E",
+        ))
+        return [(index[1], index[2], ComplexF64(dH[index])) for index in findall(!iszero, dH)]
     end
-
-    return SlaterLogGradientCache(dΓs)
+    return convert(HamiltonianDerivatives, derivatives) # without parameters the list has the element type Any
 end
 
-function build_slater_loggradient_cache(GS::GaussianState)
-    return build_slater_loggradient_cache(
-        GS.H_BdG_func,
-        GS.η,
-        GS.N;
-        parity_sector=GS.parity_sector,
-        target_state=GS.target_state,
-        target_Sz=GS.target_Sz,
-        n_flavours=GS.n_flavours,
-    )
+#=
+    The log-derivatives of an amplitude of a Gaussian state |ψ⟩. Let a†_k be the operator that creates the quasiparticle
+    k with the energy E_k, from the eigenvector w_k = (u_k, v_k) of H_BdG. The change dH = 1/2 Ψ† dH_BdG Ψ of the
+    Hamiltonian creates two quasiparticles on the state, with the weights C[k, l] = w_k† dH_BdG (conj(v_l), conj(u_l)).
+    The new state lies E_k + E_l above |ψ⟩, so in first order
+
+        |dψ⟩ = -Σ_{k<l} C[k, l] / (E_k + E_l) a†_k a†_l |ψ⟩,
+
+    and d log(amplitude) = ⟨S|dψ⟩ / ⟨S|ψ⟩ for the configuration S of the modes. This needs
+
+        c[k, l] = ⟨S| a†_k a†_l |ψ⟩ / ⟨S|ψ⟩.
+
+    ⟨S| f†_m = 0 for an empty mode m, and ⟨S| f_m = 0 for an occupied one. The coefficients of all other f†_m
+    and f_m are the rows `selected` of w_l for the operator a†_l, and the rows conj(w_k)[others] for the operator a_k,
+    in which u and v have changed places. So with W = (w_1, ...) and
+
+        K = conj(W[others, :])⁻¹ W[selected, :],
+
+    ⟨S| (a†_l - Σ_k K[k, l] a_k) = 0. Used for a†_k, and with a_m |ψ⟩ = 0, this gives
+    c[k, l] = Σ_m K[m, k] ⟨S| a_m a†_l |ψ⟩ / ⟨S|ψ⟩ = K[l, k].
+    Collecting the terms, d log(amplitude) = tr(Y dH_BdG) with Y = (conj(v); conj(u)) weights W† and
+    weights[l, k] = -K[l, k] / (2 (E_l + E_k)).
+
+    Y is 2N × 2N, and the derivatives meet only a few of its entries. So it is not formed: the function returns the
+    two factors `left` and `right` (N rows each) with Y[i, j] = Σ_k left[k, i] right[k, j].
+    A pair with E_k + E_l = 0 (zero modes) leaves |dψ⟩ open. It is left out: the smallest change that solves the equation.
+=#
+function _quasiparticle_gradient_weights(W::AbstractMatrix, energies::Vector{Float64}, occupied::Vector{Int})
+    N = length(energies)
+    is_occupied = falses(N)
+    is_occupied[occupied] .= true
+    selected = vcat(findall(is_occupied), N .+ findall(.!is_occupied))
+    others = mod1.(selected .+ N, 2N)
+    pair_energies = energies .+ energies'
+    # A practical limit, far above the error of the energies. A pair below it counts as a pair of zero modes here, although the
+    # state resolves it. Its log-derivatives would have the size 1 / (pair energy): right as a formula, but any real step is far
+    # larger than the splitting. The relative cut-off of a solver then removes all other directions, also those of a PEPS, and
+    # the optimization stands still. This happens for a start with hopping 1 and all other parameters of the size 1e-8.
+    tolerance = 1e-7 * max(1, maximum(abs, energies))
+    factorization = lu!(conj(W[others, :]); check=false)
+    # This determinant is the squared amplitude of S. If a pivot is only rounding, the amplitude is zero: no log-derivatives.
+    # Measured for N = 4 to 40: at most 26 N eps for a zero amplitude, at least 2e-5 for the others.
+    minimum(abs, diag(factorization.factors)) > 1000 * N * eps(Float64) || return Matrix(adjoint(W)), zeros(eltype(W), N, 2N)
+    K = factorization \ W[selected, :]
+    weights = ifelse.(abs.(pair_energies) .> tolerance, K ./ (-2 .* pair_energies), zero(eltype(K)))
+    return Matrix(adjoint(W[[N+1:2N; 1:N], :])), weights * adjoint(W)
 end
 
-"""
-    build_gaussian_loggradient_cache(H_BdG_func, η, N, H_BdG, Γ)
-
-Builds the `GaussianLogGradientCache` of the state with covariance matrix `Γ` of `H_BdG = H_BdG_func(η, N)`:
-the eigendecomposition and degeneracy mask of `build_slater_loggradient_cache` and the nonzero entries of
-`∂ηᵢH_maj`, without forming the dense `∂ηᵢΓ`.
-"""
-function build_gaussian_loggradient_cache(
-    H_BdG_func::Function,
-    η::AbstractVector{<:Number},
-    N::Int,
-    H_BdG::AbstractMatrix,
-    Γ::AbstractMatrix,
-)
-    H_maj = transform_H_to_majorana_qq(Matrix(H_BdG))
-    dim = size(H_maj, 1)
-    Fh = _eigen_robust(Hermitian(im .* Matrix(H_maj)))
-    μ = Fh.values; Uh = Fh.vectors
-    deg_tol = 1e-7 * max(maximum(abs, μ), one(eltype(μ)))
-    invden = ComplexF64[abs(μ[a] - μ[b]) > deg_tol ? 1 / (im * (μ[a] - μ[b])) : 0
-                        for a in 1:dim, b in 1:dim]
-
-    dH_ptr, dH_rows, dH_cols, dH_vals = majorana_derivative_entries(H_BdG_func, η, N)
-
-    # the pure-state test and Γ⁻¹ of get_Ok, once per state instead of once per sample
-    is_pure = Γ * Γ ≈ -I/4
-    Γinv = is_pure ? nothing : inv(lu!(copy(Γ); check=false))
-    return GaussianLogGradientCache(Uh, invden, dH_ptr, dH_rows, dH_cols, dH_vals, is_pure, Γinv)
-end
-
-"""
-    majorana_derivative_entries(H_BdG_func, η, N)
-
-The nonzero entries of `transform_H_to_majorana_qq(∂H/∂ηᵢ)` for all parameters `ηᵢ`, as vectors
-`(ptr, rows, cols, vals)` with the entries of parameter `i` at `ptr[i]:ptr[i+1]-1`.
-
-`∂H/∂ηᵢ` is the exact finite difference of `build_H_BdG_derivatives` (one parameter at a time, never all
-dense derivatives at once). It has only a few nonzero entries, and `Ω = kron(I(N), Ω0)` of the Majorana
-transformation is block diagonal, so each nonzero entry is transformed within its 2×2 block.
-"""
-function majorana_derivative_entries(H_BdG_func::Function, η::AbstractVector{<:Number}, N::Int)
-    S = eltype(η)
-    e = zeros(S, length(η))
-    H0 = Matrix(H_BdG_func(e, N))   # affine offset H(0)
-    dim = size(H0, 1)
-    n_modes = dim ÷ 2
-
-    ptr = [1]; rows = Int[]; cols = Int[]; vals = Float64[]
-    entries = Dict{Tuple{Int,Int},ComplexF64}()
-    for a in eachindex(η)
-        e[a] = one(S)
-        dH = Matrix(H_BdG_func(e, N)) .- H0         # ∂H/∂Re ηₐ
-        if S <: Complex
-            e[a] = im * one(S)
-            dH_im = Matrix(H_BdG_func(e, N)) .- H0  # ∂H/∂Im ηₐ
-            dH = 0.5 .* (dH .- im .* dH_im)         # Wirtinger ∂H/∂ηₐ
+# tr(Y ∂H/∂ηᵢ) for every parameter, over the nonzero entries (row, column, value) of the derivatives. Y is given by its
+# two factors, Y[column, row] = Σ_k left[k, column] right[k, row], and only the entries that meet a derivative are
+# formed. Measured for a GWGS with pairing at 12x12: 107 ms in place of 194 ms per sample with the full Y. The factors
+# of a GWGS without pairing have only the hopping block, and the other entries of the derivatives do not count.
+function _contract_derivatives(left::Matrix{T}, right::Matrix{T}, derivatives::HamiltonianDerivatives) where {T}
+    n_rows = size(left, 2)
+    gradient = zeros(ComplexF64, length(derivatives))
+    @inbounds for (i, dH) in enumerate(derivatives), (row, column, value) in dH
+        max(row, column) <= n_rows || continue
+        entry = zero(T)
+        @simd for k in axes(left, 1)
+            entry += left[k, column] * right[k, row]
         end
-        e[a] = zero(S)
-
-        _majorana_entries!(entries, dH, n_modes)
-        for (key, value) in sort!(collect(entries); by=first)
-            h_maj = 2 * imag(value)                 # the Majorana generator, as in transform_H_to_majorana_qq
-            iszero(h_maj) && continue
-            push!(rows, key[1]); push!(cols, key[2]); push!(vals, h_maj)
-        end
-        push!(ptr, length(rows) + 1)
+        gradient[i] += entry * value
     end
-    return ptr, rows, cols, vals
-end
-
-# Accumulates the nonzero entries of Ω H_qq Ω' for the qp-ordered matrix `dH` (a function barrier: the
-# type of `dH` is only known at run time in the caller).
-function _majorana_entries!(entries::Dict{Tuple{Int,Int},ComplexF64}, dH::AbstractMatrix, n_modes::Int)
-    Ω0 = [1 1; im -im] ./ sqrt(2)
-    # qp-ordered index -> (2×2 block, index in the block) of the qq ordering
-    qq_block(r) = r <= n_modes ? (r, 1) : (r - n_modes, 2)
-    # (Ω H_qq Ω')[x,y] = Σ Ω0[ρ,α] H_qq[(i,α),(j,β)] conj(Ω0[σ,β]) with x = (i,ρ), y = (j,σ)
-    empty!(entries)
-    @inbounds for c in axes(dH, 2), r in axes(dH, 1)
-        h = dH[r, c]
-        iszero(h) && continue
-        (i, α), (j, β) = qq_block(r), qq_block(c)
-        for σ in 1:2, ρ in 1:2
-            key = (2i - 2 + ρ, 2j - 2 + σ)
-            entries[key] = get(entries, key, zero(ComplexF64)) + Ω0[ρ, α] * h * conj(Ω0[σ, β])
-        end
-    end
-    return entries
+    return gradient
 end
 
 """
-    loggradient_weights(cache::GaussianLogGradientCache, Γ, G)
+    quasiparticle_log_gradient(quasiparticles, energies, occupied, hamiltonian_derivatives)
 
-Returns `Y` with `Tr(G ∂ηᵢΓ) = Σ_kl Y[l,k] (∂ηᵢH_maj)[k,l]` for every parameter (see `GaussianLogGradientCache`).
+The log-derivatives `∂ log(amplitude) / ∂ηᵢ = tr(Y ∂H_BdG/∂ηᵢ)` of the configuration with the `occupied` modes, for the
+Gaussian state on which the operators `quasiparticles` create quasiparticles with the `energies` (columns `(u, v)`, see
+`GaussianLogGradientCache`). `GaussianState` and the Gutzwiller projected state with pairing share it.
 """
-function loggradient_weights(cache::GaussianLogGradientCache, Γ::AbstractMatrix, G::AbstractMatrix)
-    Uh = cache.Uh
-    W = transpose(Uh' * G * Uh) .* cache.invden
-    V = Uh * transpose(W) * Uh'
-    return Γ * V - V * Γ
+quasiparticle_log_gradient(quasiparticles::AbstractMatrix, energies::Vector{Float64}, occupied::Vector{Int}, hamiltonian_derivatives::HamiltonianDerivatives) =
+    _contract_derivatives(_quasiparticle_gradient_weights(quasiparticles, energies, occupied)..., hamiltonian_derivatives)
+
+"""
+    log_gradient(state, S)
+
+The derivatives of the logarithm of the amplitude of the configuration `S`, one for every real parameter. For complex parameters
+there are two, see `nr_log_derivatives`. They are complex numbers: the imaginary part is the change of the phase. The free
+phase of the state is chosen such that the change `dψ` of the state is orthogonal to `ψ`; another choice adds the same
+imaginary number for all configurations.
+A configuration without amplitude gets zeros: next to a PEPS it can be drawn, but it has no weight.
+
+Two quasiparticles whose energies add up to less than 1e-7 (relative to the largest energy, if that is above 1) are left out like
+zero modes. Their part of the true derivative is huge, of the size 1 / (sum of their energies), but it holds only for steps that
+are smaller than this sum. With it the optimization would stand still.
+"""
+function log_gradient(GS::GaussianState, S::AbstractArray{<:Integer})
+    cache = GS.loggrad_cache
+    cache === nothing && throw(ArgumentError(
+        "the Gaussian log-gradient data is disabled for this state; construct it with cache_gradients=true",
+    ))
+    return quasiparticle_log_gradient(cache.quasiparticles, cache.energies, findall(==(1), vec(S)), cache.hamiltonian_derivatives)
 end
 
 """
@@ -1132,7 +877,7 @@ end
     align_bogoliubov_to_Sz(H_BdG, E, M, n_flavours; deg_tol=1e-8, comm_tol=1e-8)
 
 Rotate `M` inside each degenerate quasiparticle multiplet so that its columns are Ŝz eigenvectors, and
-return the rotated `M`. A no-op for `n_flavours == 1`, where Ŝz ≡ 0.
+return the energies `E` and the rotated `M`. A no-op for `n_flavours == 1`, where Ŝz ≡ 0.
 
 `[H_BdG, Ŝz] = 0` guarantees that a *simultaneous* eigenbasis of the two exists — it does not guarantee
 that `eigen` hands you one. Inside a degenerate eigenspace the eigensolver is free to return any basis,
@@ -1154,7 +899,7 @@ since `C(X·W) = C(X)·conj(W)`.
 function align_bogoliubov_to_Sz(H_BdG::Hermitian, E::AbstractVector, M::AbstractMatrix, n_flavours::Int;
                                 deg_tol=1e-8, comm_tol=1e-8)
     N = size(M, 1) ÷ 2
-    n_flavours == 1 && return M   # Ŝz ≡ 0, every basis is an Ŝz eigenbasis
+    n_flavours == 1 && return E, M   # Ŝz ≡ 0, every basis is an Ŝz eigenbasis
 
     Sz_op = sz_operator_BdG(N, n_flavours)
     scale = max(maximum(abs, @view E[1:N]), one(real(eltype(E))))
@@ -1184,7 +929,16 @@ function align_bogoliubov_to_Sz(H_BdG::Hermitian, E::AbstractVector, M::Abstract
         end
         if j > k # degenerate multiplet found, rotate it into an Ŝz eigenbasis
             Mc = @view M[:, k:j] # the degenerate multiplet of quasiparticle modes
-            W[k:j, k:j] = _eigen_robust(Hermitian(Mc' * Sz_op * Mc)).vectors
+            Sz_block = Mc' * Sz_op * Mc
+            if E[k] <= SMALL_LEVEL * scale && norm(Sz_block - Diagonal(Sz_block), Inf) < residual_tol(Sz_block)
+                # Small levels that have a definite Sz already (see `_split_small_levels`) are only sorted by it. The
+                # eigensolver could mix a particle and a hole of the same Sz.
+                order = sortperm(real(diag(Sz_block)))
+                W[k:j, k:j] = I(j - k + 1)[:, order]
+                E = [E[1:k-1]; E[k:j][order]; E[j+1:N+k-1]; E[N+k:N+j][order]; E[N+j+1:end]]
+            else
+                W[k:j, k:j] = _eigen_robust(Hermitian(Sz_block)).vectors
+            end
         end
         k = j + 1
     end
@@ -1192,7 +946,7 @@ function align_bogoliubov_to_Sz(H_BdG::Hermitian, E::AbstractVector, M::Abstract
     M_aligned = similar(M)
     M_aligned[:, 1:N] = @view(M[:, 1:N]) * W
     M_aligned[:, N+1:2N] = @view(M[:, N+1:2N]) * conj(W)
-    return M_aligned
+    return E, M_aligned
 end
 
 """
@@ -1202,7 +956,7 @@ Pick the quasiparticle occupation reference that puts the Bogoliubov state in th
 
 Here `Sz = Σ_m s_m n_m` is the total magnetization, with `s_m ∈ {S, S-1, …, -S}` the Sz carried and `n_m` the occupation of parton mode `m`.
 
-In `get_Γ_from_H_BdG` we build `G_dirac = M * Diagonal([occ; 1 .- occ]) * M'`, whose diagonal is the parton
+The state has the correlation matrix `G_dirac = M * Diagonal([occ; 1 .- occ]) * M'`, whose diagonal is the parton
 occupation.
 With `M = [U conj(V); V conj(U)]` that reads:
 
@@ -1228,7 +982,7 @@ Occupying quasiparticles never changes their number's parity independently of Sz
 `target_state` walks up the energy ladder *inside* that sector: `0` is the cheapest admissible `occ`,
 `1` the next cheapest, and so on. Each `occ` is a distinct quasiparticle configuration, so the ranking
 is over the many-body states of the sector, not over single modes — unlike the `target_Sz === nothing`
-path in `get_Γ_from_H_BdG`, which just fills `2·target_state` extra modes by index.
+path in `select_quasiparticles`, which just fills `2·target_state` extra modes by index.
 
 # Keyword Arguments
 - `M::AbstractMatrix`: The Bogoliubov transformation matrix.
@@ -1246,14 +1000,7 @@ path in `get_Γ_from_H_BdG`, which just fills `2·target_state` extra modes by i
 """
 function select_occ_ref_by_target_Sz(M::AbstractMatrix, E::AbstractVector, parity_sector::Int, parity_vac::Int,
                               target_Sz::Real, target_state::Int, n_flavours::Int; charge_tol=1e-8, deg_warn_tol=1e-8)
-    target_state >= 0 || throw(ArgumentError(
-        "target_state must be nonnegative, got $target_state",
-    ))
     N = size(M, 1) ÷ 2
-    N % n_flavours == 0 || throw(ArgumentError(
-        "N=$N modes is not divisible by n_flavours=$n_flavours",
-    ))
-
     Sz_arr = sz_per_mode(N, n_flavours) # [S, S-1, …, -S] for n_flavours = 2S+1
 
     U, V = get_bogoliubov_blocks(M)
@@ -1397,24 +1144,31 @@ This is an expectation value and it is a sharp quantum number only when the stat
 Sz sector e.g. was build using the `target_Sz` keyword.
 
 """
-function get_Sz_from_Γ(Γ::AbstractMatrix, n_flavours::Int)
+function get_Sz_from_Γ(Γ::AbstractMatrix{<:Real}, n_flavours::Int)
     N = size(Γ, 1) ÷ 2 # number of parton modes
-    return sum(sz_per_mode(N, n_flavours)[m] * (0.5 - real(Γ[2m-1, 2m])) for m in 1:N)
+    return sum(sz_per_mode(N, n_flavours)[m] * (0.5 - Γ[2m-1, 2m]) for m in 1:N)
 end
 get_Sz_from_Γ(GS::GaussianState) = get_Sz_from_Γ(GS.Γ, GS.n_flavours)
 
 
 """
-    get_Γ_from_H_BdG(H_BdG::Hermitian, occ_string::Vector{Int})
+    get_Γ_from_H_BdG(H_BdG::Hermitian, parity_sector; target_state=0, target_Sz=nothing, n_flavours=1) -> Γ, occ_ref
 
-Given a Bogoliubov-de Gennes Hamiltonian matrix `H_BdG` and an occupation string `occ_string`, this function computes the correlation matrix Γ in the Majorana basis (qq-ordered).
-
-# Keyword Arguments
-- `H_BdG::Hermitian`: The Bogoliubov-de Gennes Hamiltonian matrix `H_BdG = [T D; D† -Tᵀ]` (qp-ordered) of size `2N x 2N`.
-- `occ_string::Vector{Int}`: A vector of occupation numbers (0 or 1) for each site, of length `N`.
+The covariance matrix `Γ` in the Majorana basis (qq-ordered) of the state that `select_quasiparticles` picks, and the occupations of its quasiparticles.
+"""
+function get_Γ_from_H_BdG(H_BdG::Hermitian, parity_sector::Int; kwargs...)
+    quasiparticles, _, occ_ref = select_quasiparticles(H_BdG, parity_sector; kwargs...)
+    return _covariance_matrix(quasiparticles), occ_ref
+end
 
 """
-function get_Γ_from_H_BdG(
+    select_quasiparticles(H_BdG::Hermitian, parity_sector; target_state=0, target_Sz=nothing, n_flavours=1) -> quasiparticles, energies, occ_ref
+
+Diagonalizes the Bogoliubov-de Gennes Hamiltonian matrix `H_BdG = [T D; D† -Tᵀ]` (qp-ordered, `2N x 2N`) and picks one of its states: the one with the parity `parity_sector` and, if it is given, the magnetization `target_Sz`. `target_state` counts the states of this sector from the lowest one.
+
+Returns the operators that create or remove a quasiparticle on this state with their energies (see `GaussianLogGradientCache`), and the occupation `occ_ref` (0 or 1) of the quasiparticles in the state. For several flavours the quasiparticles have a definite Sz.
+"""
+function select_quasiparticles(
     H_BdG::Hermitian,
     parity_sector::Int;
     target_state::Int=0,
@@ -1435,66 +1189,49 @@ function get_Γ_from_H_BdG(
         "N=$N modes is not divisible by n_flavours=$n_flavours",
     ))
 
-    # Diagonalize the BdG Hamiltonian with the Bogoliubov transformation M
     E, M = bogoliubov(H_BdG; n_flavours)
-    M = align_bogoliubov_to_Sz(H_BdG, E, M, n_flavours)
+    E, M = align_bogoliubov_to_Sz(H_BdG, E, M, n_flavours)
 
-    # Construct the Correlation matrix in the Dirac basis (diagonal, quasiparticles) (qp-ordered)
-    parity_vac = getParity(get_Γ_from_bogoliubov(M, zeros(Int, N))) # parity of the vacuum of M
-    particle_occ = if target_Sz === nothing
+    parity_vac = getParity(_covariance_matrix(M[:, 1:N])) # parity of the vacuum of M
+    occ_ref = if target_Sz === nothing
         nfill = mod(parity_sector + parity_vac, 2) + 2 * target_state
         nfill <= N || throw(ArgumentError(
             "target_state=$target_state is incompatible with parity_sector=" *
             "$parity_sector for N=$N",
         ))
-        occupation = zeros(Int, N)
-        nfill > 0 && (@views occupation[(N - nfill + 1):N] .= 1)
-        occupation
+        [k > N - nfill ? 1 : 0 for k in 1:N]
     else
-        select_occ_ref_by_target_Sz(
-            M,
-            E,
-            parity_sector,
-            parity_vac,
-            target_Sz,
-            target_state,
-            n_flavours,
-        )
+        select_occ_ref_by_target_Sz(M, E, parity_sector, parity_vac, target_Sz, target_state, n_flavours)
     end
-    return get_Γ_from_bogoliubov(M, particle_occ), particle_occ
+    # column k of M creates the quasiparticle k, column N + k removes it
+    selected = [occ_ref[k] == 1 ? N + k : k for k in 1:N]
+    return M[:, selected], E[selected], occ_ref
 end
 
-# The covariance matrix in the Majorana basis (qq-ordered) of the state with the quasiparticles `particle_occ` of the
-# Bogoliubov transformation `M`
-function get_Γ_from_bogoliubov(M::AbstractMatrix, particle_occ::Vector{Int})
-    N = size(M, 1) ÷ 2
-    hole_occ = 1 .- particle_occ
-    G_diag_dirac = Diagonal(vcat(particle_occ, hole_occ))
+"""
+    _covariance_matrix(annihilators)
 
-    # Transform G to the original basis using the Bogoliubov transformation M (qp-ordered)
-    G_dirac = M * G_diag_dirac * M'
+The covariance matrix in the Majorana basis of the Gaussian state on which the operators `annihilators` give zero
+(columns `(a, b)` for `Σ_m (a[m] f_m + b[m] f†_m)`, orthonormal).
 
-    # bring to qq-ordering
-    perm = begin
-        p = zeros(Int, 2N)
-        p[1:2:2N] = 1:N
-        p[2:2:2N] = N+1:2N
-        p
+The mode `m` has the two Majorana modes `γ_{2m-1} = f_m + f†_m` and `γ_{2m} = -i (f_m - f†_m)`, and
+`Γ[j, k] = -(i/2) ⟨γ_j γ_k⟩` for `j ≠ k`. This matrix is real and antisymmetric, and `Γ[2m-1, 2m] = 1/2 - ⟨n_m⟩`.
+With `Ψ = (f_1, ..., f†_1, ...)` and the matrix `R` of the operators, `⟨Ψ Ψ†⟩ = conj(R R†)`. So with the rows
+`q_j` of the Majorana modes in the basis of these operators, `⟨γ_j γ_k⟩ = q_j · conj(q_k)`.
+
+The matrix `Γ` of a `GaussianState` has `γ_{2m} = i (f_m - f†_m)` and `Γ[j, k] = (i/2) ⟨γ_j γ_k⟩` (see `get_correlators`).
+This is the matrix for the complex conjugate of the annihilators, that is for its operators `quasiparticles` themselves.
+"""
+function _covariance_matrix(annihilators::AbstractMatrix{<:Number})
+    n_modes = size(annihilators, 2)
+    majorana_rows = Matrix{ComplexF64}(undef, 2n_modes, n_modes)
+    for m in 1:n_modes
+        f, f_dagger = view(annihilators, m, :), view(annihilators, n_modes + m, :)
+        majorana_rows[2m-1, :] .= conj.(f) .+ conj.(f_dagger)
+        majorana_rows[2m, :] .= im .* (conj.(f_dagger) .- conj.(f))
     end
-    G_dirac = G_dirac[perm, perm]
-
-    # Transform G from the Dirac basis to the Majorana basis (qq-ordered) using the transformation matrix Ω
-    Ω0 = [1 1; im -im] ./ sqrt(2)
-    Ω = kron(I(N), Ω0) # Extend to all sites
-
-    G_majorana = Ω * G_dirac * Ω'
-
-    # the covariance matrix is then obtained by
-    Γ_majorana = ( -im .* (2G_majorana - I)) ./ 2
-
-    @assert Γ_majorana ≈ -transpose(Γ_majorana) "Γ is not skew-symmetric!"
-
-    return (Γ_majorana - transpose(Γ_majorana)) / 2 # we symmetrize to avoid numerical issues
+    covariance_matrix = imag.(majorana_rows * adjoint(majorana_rows)) ./ 2
+    return (covariance_matrix .- transpose(covariance_matrix)) ./ 2 # exactly antisymmetric
 end
 
 function transform_H_to_majorana_qq(H_BdG::AbstractMatrix)
@@ -1519,19 +1256,6 @@ function transform_H_to_majorana_qq(H_BdG::AbstractMatrix)
     h = 2 .* imag(H_majorana)
 
     return real.(h)
-end
-
-"""
-    build_G_diag_dirac(occ_string::Vector{Int})
-
-Builds the diagonal correlation matrix G matrix in the Dirac basis (qp-ordered) for a given occupation string.
-
-"""
-function build_G_diag_dirac(occ_string::Vector{Int})
-    particle_occ = occ_string
-    hole_occ = 1 .- particle_occ
-
-    return Diagonal([particle_occ; hole_occ])
 end
 
 """
@@ -1582,28 +1306,6 @@ function residual_tol(As::AbstractMatrix...)
     return 1e6 * n * eps(T) * scale
 end
 
-"""
-    bogoliubov(H::Hermitian; n_flavours=1)
-
-Return the spectrum and canonical transform that diagonalize the fermionic quadratic Hamiltonian `H`.
-
-The Bogoliubov matrix `M = [U conj(V); V conj(U)]` satisfies `M' * H * M == diagm(vcat(E, -E))`, and the
-returned vector `E` contains the positive eigenvalues in descending order.
-
-Degenerate spectra are handled robustly by splitting the modes into two groups:
-
-- **Nonzero modes** (`|E| > zero_tol`). Their `+E` / `-E` eigenspaces are distinct, but a near-degenerate
-  `±E` pair at very small `|E|` is mixed by the eigensolver and would break the particle-hole pairing.
-  We therefore orthogonalize `[X  C(X)]` through its SVD (polar) factor, which absorbs that mixing as a
-  subspace rotation and restores the canonical structure.
-- **Exact zero modes** (`|E| <= zero_tol`). Here `+E` and `-E` coincide, so `[X  C(X)]` becomes rank
-  deficient and the SVD step is ill-defined. The zero-mode subspace is invariant under particle-hole
-  conjugation, so we instead rebuild a particle-hole symmetric (Majorana) basis of it and pair the
-  Majoranas into fermions. With several flavours (`n_flavours > 1`) the zero modes get a definite Sz.
-
-This guarantees the canonical (anti)commutation relations by construction, so the resulting `M` is always a
-valid Bogoliubov transformation and is well-conditioned for the subsequent Bloch-Messiah decomposition.
-"""
 function _svd_robust(A)
     # LAPACK's divide-and-conquer SVD (gesdd, Julia's default) is unreliable on matrices whose
     # singular values are all equal, such as [X C(X)] in bogoliubov (nearly unitary, σ = 1): it
@@ -1643,8 +1345,42 @@ function _eigen_robust(H::Union{Hermitian,Symmetric})
     return F
 end
 
-function bogoliubov(H::Hermitian; n_flavours::Int=1, tol=nothing)
+# Levels below this share of the largest level can belong to the group of the zero modes (see `zero_mode_threshold`).
+const SMALL_LEVEL = 1e-4
+
+"""
+    bogoliubov(H::Hermitian; n_flavours=1)
+
+Return the spectrum and canonical transform that diagonalize the fermionic quadratic Hamiltonian `H`.
+
+The Bogoliubov matrix `M = [U conj(V); V conj(U)]` satisfies `M' * H * M == diagm(vcat(E, -E))`, and the
+returned vector `E` contains the positive eigenvalues in descending order.
+
+Degenerate spectra are handled robustly by splitting the modes into two groups:
+
+- **Nonzero modes** (`|E| > zero_tol`). Their `+E` / `-E` eigenspaces are distinct, but a near-degenerate
+  `±E` pair at very small `|E|` is mixed by the eigensolver and would break the particle-hole pairing.
+  We therefore orthogonalize `[X  C(X)]` through its SVD (polar) factor, which absorbs that mixing as a
+  subspace rotation and restores the canonical structure.
+- **Exact zero modes** (`|E| <= zero_tol`). Here `+E` and `-E` coincide, so `[X  C(X)]` becomes rank
+  deficient and the SVD step is ill-defined. The zero-mode subspace is invariant under particle-hole
+  conjugation, so we instead rebuild a particle-hole symmetric (Majorana) basis of it and pair the
+  Majoranas into fermions. With several flavours (`n_flavours > 1`) the zero modes get a definite Sz.
+  Levels that are small but not zero (see `zero_mode_threshold`) belong to this group as well. In the new basis `H` is a
+  small matrix of the size of these levels. It is diagonalized on its own, so that they get their own energies, too.
+
+This guarantees the canonical (anti)commutation relations by construction, so the resulting `M` is always a
+valid Bogoliubov transformation and is well-conditioned for the subsequent Bloch-Messiah decomposition.
+"""
+function bogoliubov(H::Hermitian; n_flavours::Int=1)
     N = div(size(H, 1), 2)
+    return _bogoliubov(H, sz_per_mode(N, n_flavours), 1e-11 * maximum(abs, H)) # the same floor as in zero_mode_threshold
+end
+
+# `charges` is the Sz of every mode. Entries of H up to `noise` count as rounding errors.
+function _bogoliubov(H::Hermitian, charges::AbstractVector, noise::Real)
+    N = div(size(H, 1), 2)
+    has_charges = any(!iszero, charges)
 
     # Particle-hole conjugation C: [X_u; X_v] -> [conj(X_v); conj(X_u)]. C is the antiunitary
     # symmetry of the BdG Hamiltonian (C H C⁻¹ = -H): it maps an eigenvector at energy +E to
@@ -1684,52 +1420,91 @@ function bogoliubov(H::Hermitian; n_flavours::Int=1, tol=nothing)
             # Bogoliubov vacuum is the definite-N, particle-hole-symmetric half-filled ground state.
             Z = M0[:, zero_idx]
             u_basis = _svd_robust(Z[1:N, :]).U[:, 1:n_zero_pairs] # orthonormal particle orbitals
-            if n_flavours > 1
+            orbital_charges = zeros(n_zero_pairs)
+            if has_charges
                 # With several flavours every orbital must have a definite Sz before one half is filled: a filled
                 # mixture of up and down cannot be rotated into Sz eigenvectors afterwards. The orbitals are sorted
                 # by Sz and every second one is filled, so that the spins are balanced.
-                u_basis = u_basis * _eigen_robust(Hermitian(u_basis' * Diagonal(sz_per_mode(N, n_flavours)) * u_basis)).vectors
-                u_basis = u_basis[:, vcat(1:2:n_zero_pairs, 2:2:n_zero_pairs)]
+                orbital_charges, W = _eigen_robust(Hermitian(u_basis' * Diagonal(charges) * u_basis))
+                u_basis = u_basis * W
             end
+            # Levels that are small but not zero: their orbitals are those of the hopping within the same Sz. A level
+            # above zero stays empty and a level below zero is filled.
+            levels = zeros(n_zero_pairs)
+            hopping = u_basis' * H[1:N, 1:N] * u_basis
+            if maximum(abs, hopping) > noise
+                sz_doubled = round.(Int, 2 .* orbital_charges)
+                for sector in unique(sz_doubled)
+                    orbitals = findall(==(sector), sz_doubled)
+                    levels[orbitals], W = _eigen_robust(Hermitian(hopping[orbitals, orbitals]))
+                    u_basis[:, orbitals] = u_basis[:, orbitals] * W
+                end
+            end
+            small = sort(findall(>(noise), abs.(levels)); by=k -> -abs(levels[k])) # descending energy
+            exact = findall(<=(noise), abs.(levels))
+            has_charges && (exact = exact[vcat(1:2:end, 2:2:end)])
+            m = length(exact) ÷ 2
             particles = vcat(u_basis, zeros(eltype(u_basis), N, n_zero_pairs))
-            m = n_zero_pairs ÷ 2
-            X = hcat(X, particles[:, 1:m], _ph_conj(particles[:, m+1:end]))
+            X = hcat(X, (levels[k] > 0 ? particles[:, [k]] : _ph_conj(particles[:, [k]]) for k in small)...)
+            X = hcat(X, particles[:, exact[1:m]], _ph_conj(particles[:, exact[m+1:end]]))
+            mixed_levels = maximum(abs, Dblock) > noise
         else
             # Exact zero modes: the E = 0 eigenspace is mapped onto itself by C and makes [X  C(X)] rank
             # deficient, so we rebuild a particle-hole symmetric (Majorana) basis and pair them into fermions.
             Z = M0[:, zero_idx]
-            if n_flavours > 1
+            if has_charges
                 # Zero modes with a definite Sz ≠ 0 are no Majoranas: C maps the charge q to -q, so the modes with q > 0
                 # and their C-images are already fermions. One of the two is taken in turn, so that the spins are balanced.
                 # Only the modes with q = 0 (integer spin) are left for the Majorana basis. The charges are multiples of 1/2.
                 Z = Matrix(qr(Z).Q)
-                charges, W = _eigen_robust(Hermitian(Z' * sz_operator_BdG(N, n_flavours) * Z))
+                zero_mode_charges, W = _eigen_robust(Hermitian(Z' * Diagonal(vcat(charges, -charges)) * Z))
                 Z = Z * W
-                charged = Z[:, charges .> 1/4]
+                charged = Z[:, zero_mode_charges .> 1/4]
                 X = hcat(X, charged[:, 1:2:end], _ph_conj(charged[:, 2:2:end]))
-                Z = Z[:, abs.(charges) .< 1/4]
+                Z = Z[:, abs.(zero_mode_charges) .< 1/4]
             end
-            isempty(Z) || (X = hcat(X, _zero_mode_fermions(Z, _ph_conj, size(Z, 2) ÷ 2)))
+            isempty(Z) || (X = hcat(X, _zero_mode_fermions(Z, _ph_conj)))
+            mixed_levels = true
+        end
+
+        if mixed_levels
+            block = length(pos_idx)+1:N
+            X[:, block] = _split_small_levels(X[:, block], H, charges, noise)
         end
     end
 
     M = hcat(X, _ph_conj(X))
 
-    U = M[1:N, 1:N]
-    V = M[N+1:end, 1:N]
-
     # E = diag(M' H M) so that E[k] = -E[k+N] exactly.
     E = real.(diag(M' * H * M))
 
-    @assert norm(M' * M - I, Inf) < (isnothing(tol) ? residual_tol(M) : tol) "Bogoliubov M is not unitary."
-    @assert norm(U'U + V'V - I, Inf) < (isnothing(tol) ? residual_tol(U, V) : tol) "Bogoliubov blocks violate U'U + V'V = I."
-    @assert norm(transpose(U) * V + transpose(V) * U, Inf) < (isnothing(tol) ? residual_tol(U, V) : tol) "Bogoliubov blocks violate UᵀV + VᵀU = 0."
+    # contains U'U + V'V = I and UᵀV + VᵀU = 0
+    @assert norm(M' * M - I, Inf) < residual_tol(M) "Bogoliubov M is not unitary."
 
     return E, M
 end
 
+# The modes `X` were built as zero modes of `H`. In their basis `H` is a small BdG matrix. If its entries are larger than
+# rounding errors, the levels are small but not zero, and `X` mixes them. Divided by its largest entry the matrix has
+# levels of the order 1, so it is diagonalized like any other, and zero modes among larger levels are found again there.
+function _split_small_levels(X::AbstractMatrix, H::Hermitian, charges::AbstractVector, noise::Real)
+    N, n = length(charges), size(X, 2)
+    M = hcat(X, vcat(conj.(X[N+1:end, :]), conj.(X[1:N, :]))) # [X  C(X)] as in _bogoliubov
+    H_small = M' * H * M
+    scale = maximum(abs, H_small)
+    scale > noise || return X
+
+    swapped = [n+1:2n; 1:n]
+    H_small = (H_small + H_small') / (2 * scale) # exactly Hermitian and particle-hole symmetric
+    H_small = (H_small - conj(H_small[swapped, swapped])) / 2
+    isreal(H_small) && (H_small = real(H_small)) # a real Hamiltonian keeps real modes
+    charges_small = [round(2 * dot([charges; -charges], abs2.(x))) / 2 for x in eachcol(X)] # multiples of 1/2
+    _, M_small = _bogoliubov(Hermitian(H_small), charges_small, noise / scale)
+    return M * M_small[:, 1:n]
+end
+
 """
-    zero_mode_threshold(E; rel_floor=1e-11, rel_ceiling=1e-4)
+    zero_mode_threshold(E; rel_floor=1e-11, rel_ceiling=$SMALL_LEVEL)
 
 Choose, from the spectrum `E` of a BdG Hamiltonian, the energy below which a mode is treated as a zero
 mode. A fixed absolute tolerance is not generic and we use the meaningful scale: `‖H‖ ≈ maximum(|E|)`
@@ -1744,23 +1519,26 @@ mode. A fixed absolute tolerance is not generic and we use the meaningful scale:
 E = [-1.0, -0.01, -0.00002, 0.00002, 0.01, 1.0]
 ```
 Here, `maximum(|E|)=1.0`, so `rel_floor·‖H‖=1e-11` and `rel_ceiling·‖H‖=1e-4`.
-This means that the mode at `±0.00002` is treated as a zero mode, while the modes at `±0.01` and `±1.0` are part of the bulk spectrum.
+This means that the mode at `±0.00002` is treated together with the zero modes (see `_split_small_levels`), while the modes at `±0.01` and `±1.0` are part of the bulk spectrum.
 
 """
-function zero_mode_threshold(E::AbstractVector; rel_floor=1e-11, rel_ceiling=1e-4)
+function zero_mode_threshold(E::AbstractVector; rel_floor=1e-11, rel_ceiling=SMALL_LEVEL)
     scale = maximum(abs, E)
     scale == 0 && return float(one(scale))          # H ≡ 0: handled by the caller's even-count check
     a = sort(abs.(E))
     k = count(<(rel_ceiling * scale), a)            # number of near-zero candidates
     k == 0 && return rel_floor * scale              # gapped: only machine-zeros are zero modes
+    while k < length(a) && a[k+1] - a[k] <= rel_floor * scale
+        k += 1                                      # equal up to rounding (±E, degenerate levels): these stay together
+    end
     bottom = k < length(a) ? a[k+1] : scale         # bottom of the bulk spectrum
     return sqrt(a[k] * bottom)                      # cut in the middle of the gap (log scale)
 end
 
 """
-    _zero_mode_fermions(Z, _ph_conj, n_pairs)
+    _zero_mode_fermions(Z, _ph_conj)
 
-Build `n_pairs` fermionic zero-mode creation vectors from the `2*n_pairs` orthonormal zero-energy
+Build the fermionic zero-mode creation vectors, one per pair of the orthonormal zero-energy
 eigenvectors stored as columns of `Z`. The zero-mode subspace is invariant under particle-hole
 conjugation `C`, so we first construct a particle-hole symmetric (Majorana) basis `ω` satisfying
 `C(ω) = ω`. The Majorana condition `A·conj(w) = w` is the `+1` eigenspace of the antiunitary involution
@@ -1769,7 +1547,7 @@ basis exactly (to machine precision) and robustly via a single real symmetric ei
 Majoranas are then paired into complex fermions `c† = (γ₁ + i γ₂)/√2`, whose columns, together with their
 `C`-images, satisfy the CAR exactly.
 """
-function _zero_mode_fermions(Z::AbstractMatrix, _ph_conj, n_pairs::Int; tol=nothing)
+function _zero_mode_fermions(Z::AbstractMatrix, _ph_conj)
     # Re-orthonormalize the zero-mode eigenvectors. For a degenerate eigenvalue cluster (all the
     # zero modes share E = 0), LAPACK's MRRR driver (syevr, used by `eigen` for real-symmetric
     # matrices) can return eigenvectors that span the correct subspace but are not mutually
@@ -1784,9 +1562,9 @@ function _zero_mode_fermions(Z::AbstractMatrix, _ph_conj, n_pairs::Int; tol=noth
     # so T(w) = A * conj(w) is an antiunitary involution (T² = I).
     A = Z' * _ph_conj(Z)
     A = (A + transpose(A)) / 2 # enforce the exact symmetry expected of a PH involution
-    @assert norm(A' * A - I, Inf) < (isnothing(tol) ? residual_tol(A) : tol) "Particle-hole operator is not unitary on the zero-mode subspace."
+    @assert norm(A' * A - I, Inf) < residual_tol(A) "Particle-hole operator is not unitary on the zero-mode subspace."
 
-    dim = size(A, 1) # = 2 * n_pairs
+    dim = size(A, 1)
     # Real representation of T on (Re w, Im w): writing w = wr + i·wi and A = Ar + i·Ai,
     # T(w) = (Ar·wr + Ai·wi) + i·(Ai·wr − Ar·wi), i.e. the real symmetric involution below.
     # Its +1 eigenspace (dimension `dim`) is exactly the orthonormal Majorana (C-real) basis.
@@ -1821,11 +1599,7 @@ function _zero_mode_fermions(Z::AbstractMatrix, _ph_conj, n_pairs::Int; tol=noth
 
     # Pair consecutive Majoranas into fermionic creation operators c† = (γ₁ + i γ₂)/√2 (now real-type with
     # imaginary-type, see above).
-    X0 = Matrix{ComplexF64}(undef, size(Z, 1), n_pairs)
-    for j in 1:n_pairs
-        @views X0[:, j] .= (Zm[:, 2j-1] .+ im .* Zm[:, 2j]) ./ sqrt(2)
-    end
-    return X0
+    return (Zm[:, 1:2:end] .+ im .* Zm[:, 2:2:end]) ./ sqrt(2)
 end
 
 """
@@ -2227,64 +2001,6 @@ function truncated_bloch_messiah(Dmat,UVmat,Cmat)
     return Dmat_prime, UVmat_prime, Cmat_prime
 end
 
-function get_matrix_element(H_BdG::Hermitian, j_prime::Vector{Int}, j::Vector{Int})
-    N = size(H_BdG, 1) ÷ 2
-
-    @assert length(j_prime) == length(j) "j and j' should have the same length"
-    @assert length(j) == N "j and j' should have length N"
-    @assert all(x -> x == 0 || x == 1, j) "j should be a binary vector"
-    @assert all(x -> x == 0 || x == 1, j_prime) "j' should be a binary vector"
-
-    T = H_BdG[1:N, 1:N]
-    D = H_BdG[1:N, N+1:end]
-
-    # Find the sites where the occupation differs
-    diff_sites = findall(j_prime .!= j)
-    num_diff = length(diff_sites)
-
-    if num_diff == 0
-        # Diagonal element: sum over single-particle energies
-        # H_diag = sum_a T_{aa}
-        val = 0.0 + 0.0im
-        for a in 1:N
-            if j[a] == 1
-                val += T[a, a]
-            end
-        end
-        return val
-
-    elseif num_diff == 2
-        # Differs by 2 sites: could be a hopping or a pairing term
-        a, b = diff_sites[1], diff_sites[2]
-
-        # Determine the sign from the fermionic string (parity of particles between the two sites)
-        particles_between = sum(j[min(a,b)+1 : max(a,b)-1])
-        fermion_sign = (-1)^particles_between
-
-        if j_prime[a] == 1 && j_prime[b] == 0 && j[a] == 0 && j[b] == 1
-            # Hopping: c^†_a c_b
-            return fermion_sign * T[a, b]
-        elseif j_prime[a] == 0 && j_prime[b] == 1 && j[a] == 1 && j[b] == 0
-            # Hopping: c^†_b c_a
-            # Notice the fermion string sign implicitly handles the commutation
-            return fermion_sign * T[b, a]
-        elseif j_prime[a] == 1 && j_prime[b] == 1 && j[a] == 0 && j[b] == 0
-            # Pair creation: c^†_a c^†_b
-            return fermion_sign * D[a, b]  # D is usually antisymmetric
-        elseif j_prime[a] == 0 && j_prime[b] == 0 && j[a] == 1 && j[b] == 1
-            # Pair annihilation: c_a c_b
-            # Matrix element is D^†_{ab} or conj(D_{ba})
-            return fermion_sign * conj(D[a, b])
-        else
-            return 0.0 + 0.0im
-        end
-    else
-        # Operators strictly act on at most 2 sites.
-        # If configurations differ by 1, 3, 4, or more sites, the matrix element is 0.
-        return 0.0 + 0.0im
-    end
-end
-
 # ------------------------------------------------------------------------------------------------ #
 #                               Optimization of only fermionic Gaussian states                     #
 # ------------------------------------------------------------------------------------------------ #
@@ -2310,7 +2026,7 @@ mean-field ground state of a family of quadratic Hamiltonians whose parameters a
   sector of lower energy. If both sectors have the same optimal energy (to `gradtol`), it is the even one. This
   happens with zero modes, and when a symmetry makes the two sectors equal (particle-hole symmetry on a lattice
   with an odd number of sites).
-- `nstarts=20`: the number of random starting states per parity sector. The optimization can end in a local minimum, so the best result of several starts is kept.
+- `nstarts=5`: the number of random starting states per parity sector. The optimization can end in a local minimum, so the best result of several starts is kept.
   A warning is shown if the start that gave the best state of a sector stopped at `maxiter` before it converged.
   It is shown once per sector, not for every start. With a given `parity_sector` only this sector is checked,
   with `nothing` both are, because both energies decide which sector is returned.
@@ -2723,7 +2439,7 @@ function build_cost_function(H_mf::Hermitian, channels::AbstractVector{MeanField
     T = H_mf[1:N, 1:N]
     D = H_mf[1:N, N+1:2N]
 
-    function cost_function(Γ::AbstractMatrix)
+    function cost_function(Γ::AbstractMatrix{<:Real})
         size(Γ) == (2N, 2N) || throw(DimensionMismatch(
             "Γ must be a $(2N) × $(2N) matrix, got $(size(Γ))",
         ))
@@ -2761,16 +2477,15 @@ covariance matrix `Γ`.
 The Majorana operators are `γ_{2k-1} = c_k + c†_k` and `γ_{2k} = i (c_k - c†_k)`, so `c_k = (γ_{2k-1} - i γ_{2k}) / 2`,
 and their correlations are `⟨γ_a γ_b⟩ = δ_ab - 2i Γ_ab`. Both `C` and `F` are linear in `Γ`.
 """
-function get_correlators(Γ::AbstractMatrix)
-    maximum(abs, imag(Γ)) <= 1e-10 || throw(ArgumentError("the covariance matrix Γ must be real"))
+function get_correlators(Γ::AbstractMatrix{<:Real})
     N = size(Γ, 1) ÷ 2
 
     # the blocks of ⟨γ_a γ_b⟩ - δ_ab = -2i Γ_ab between the odd (γ_{2k-1}) and the even (γ_{2k}) Majorana operators
     odd, even = 1:2:2N, 2:2:2N
-    Γ_oo = real(Γ[odd, odd])
-    Γ_oe = real(Γ[odd, even])
-    Γ_eo = real(Γ[even, odd])
-    Γ_ee = real(Γ[even, even])
+    Γ_oo = Γ[odd, odd]
+    Γ_oe = Γ[odd, even]
+    Γ_eo = Γ[even, odd]
+    Γ_ee = Γ[even, even]
 
     C = (I - im * Γ_oo - Γ_oe + Γ_eo - im * Γ_ee) / 2
     F = (-im * Γ_oo - Γ_oe - Γ_eo + im * Γ_ee) / 2
@@ -2802,7 +2517,7 @@ function build_mean_field_hamiltonian(H_mf::Hermitian, channels::AbstractVector{
     T = H_mf[1:N, 1:N]
     D = H_mf[1:N, N+1:2N]
 
-    function mean_field_hamiltonian(Γ::AbstractMatrix)
+    function mean_field_hamiltonian(Γ::AbstractMatrix{<:Real})
         size(Γ) == (2N, 2N) || throw(DimensionMismatch(
             "Γ must be a $(2N) × $(2N) matrix, got $(size(Γ))",
         ))
@@ -2866,14 +2581,11 @@ energy with respect to `R` follows as `¼ [Γ, h] R`. The state is stationary if
 function optimize_gaussian_state(
     cost_function::Function,
     mean_field_hamiltonian::Function,
-    Γ0::AbstractMatrix;
+    Γ0::AbstractMatrix{<:Real};
     method::Symbol=:LBFGS,
     maxiter::Int=1000,
     gradtol::Real=1e-8,
 )
-    maximum(abs, imag(Γ0)) <= 1e-10 || throw(ArgumentError("the covariance matrix Γ0 must be real"))
-    Γ_start = real(Γ0)
-
     # the rotation R stays orthogonal during the optimization (Stiefel manifold of orthogonal matrices).
     # After each step R is made orthogonal again with a Cholesky decomposition (:CholQR). Optim's default uses an SVD
     # (gesdd), which is unreliable for matrices whose singular values are all equal. :CholQR is also faster so the choice is clear.
@@ -2884,24 +2596,24 @@ function optimize_gaussian_state(
     end
 
     # the energy and its derivative as functions of the rotation R
-    energy(R) = cost_function(rotate_Γ(Γ_start, R))
+    energy(R) = cost_function(rotate_Γ(Γ0, R))
     function energy_derivative!(dE_dR, R)
-        Γ = rotate_Γ(Γ_start, R)
+        Γ = rotate_Γ(Γ0, R)
         h = transform_H_to_majorana_qq(Matrix(mean_field_hamiltonian(Γ)))
         dE_dR .= (Γ * h - h * Γ) * R ./ 4
         return dE_dR
     end
 
-    R_start = Matrix{Float64}(I, size(Γ_start)...)
+    R_start = Matrix{Float64}(I, size(Γ0)...)
     options = Optim.Options(; iterations=maxiter, g_abstol=gradtol)
     result = Optim.optimize(energy, energy_derivative!, R_start, optimizer, options)
 
     convergence = (; converged=Optim.converged(result), iterations=Optim.iterations(result), largest_derivative=Optim.g_residual(result))
 
-    Γ_opt = rotate_Γ(Γ_start, Optim.minimizer(result))
+    Γ_opt = rotate_Γ(Γ0, Optim.minimizer(result))
 
     # parity cannot change during optimization, but check anyway
-    getParity(Γ_opt) == getParity(Γ_start) || error("the optimization changed the fermion parity of the state")
+    getParity(Γ_opt) == getParity(Γ0) || error("the optimization changed the fermion parity of the state")
     return Γ_opt, convergence
 end
 
@@ -2911,7 +2623,7 @@ end
 Rotates the Majorana operators of the Gaussian state with the covariance matrix `Γ` by the real orthogonal matrix `R`.
 The result is the covariance matrix of a Gaussian state again. A rotation with `det(R) = 1` keeps the parity.
 """
-function rotate_Γ(Γ::AbstractMatrix, R::AbstractMatrix)
+function rotate_Γ(Γ::AbstractMatrix{<:Real}, R::AbstractMatrix)
     isreal(R) || throw(ArgumentError("R must be real"))
     transpose(R) * R ≈ I || throw(ArgumentError("R must be orthogonal"))
 
@@ -2979,7 +2691,7 @@ sum of the level energies. Then the `GaussianState` built from `η` is not the o
   vector otherwise.
 """
 function map_Γ_to_mean_field_params(
-    Γ::AbstractMatrix,
+    Γ::AbstractMatrix{<:Real},
     H_mf::Hermitian,
     channels::AbstractVector{MeanFieldChannel},
     bonds::AbstractVector{Tuple{Int,Int}},

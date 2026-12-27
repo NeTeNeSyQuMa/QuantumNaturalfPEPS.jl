@@ -60,23 +60,8 @@ function get_rotator(Ok_Tensor, S; update=exp_update, factor=0.05)
     return itensor(u, inds_, inds_')
 end
 function get_rotator(i, j, peps, env_top, env_down, h_envs_r, h_envs_l)
-    Ok_Tensor = peps[i, j]
-    f = 0
-    if j != size(peps, 2)
-        Ok_Tensor *= h_envs_r[i,j]
-    end
-    if i != 1
-        Ok_Tensor *= env_top[i-1].env[j]
-        f += env_top[i-1].f
-    end
-    if i != size(peps, 1)
-        Ok_Tensor *= env_down[end-i+1].env[j]
-        f += env_down[end-i+1].f
-    end
-    if j != 1
-        Ok_Tensor *= h_envs_l[i,j-1]
-    end
-    return Ok_Tensor
+    f = (i == 1 ? 0 : env_top[i-1].f) + (i == size(peps, 1) ? 0 : env_down[end-i+1].f) # the factor of the environments, it cancels here
+    return peps[i, j] * get_Ok(peps, env_top, env_down, f, h_envs_r, h_envs_l, i, j)
 end
 
 function rotate_to_product_state(peps, S=zeros(Int, size(peps)...); k=20, verbose=false, kwargs...)
@@ -137,9 +122,6 @@ end
 function rotate_to_product_state_sweep_down(peps, logψ, env_top, env_down, h_envs_r, h_envs_l; S=zeros(Int, size(peps)...), verbose=false, kwargs...)
     c = 0
     for i in 1:size(peps, 1)
-        view_r = @view h_envs_r[i, :]
-        view_l = @view h_envs_l[i, :]
-        QuantumNaturalfPEPS.get_horizontal_envs!(peps, env_top, env_down, S, i, view_r, view_l)
         h_envs_r, h_envs_l = QuantumNaturalfPEPS.get_all_horizontal_envs(peps, env_top, env_down, S)
         
         Ok_Tensors = [QuantumNaturalfPEPS.get_rotator(i, j, peps, env_top, env_down, h_envs_r, h_envs_l) for j in 1:size(peps, 2)]
@@ -171,9 +153,6 @@ end
 function rotate_to_product_state_sweep_up(peps, logψ, env_top, env_down, h_envs_r, h_envs_l; S=zeros(Int, size(peps)...), verbose=false, kwargs...)
     c = 0
     for i in size(peps, 1):-1:1
-        view_r = @view h_envs_r[i, :]
-        view_l = @view h_envs_l[i, :]
-        QuantumNaturalfPEPS.get_horizontal_envs!(peps, env_top, env_down, S, i, view_r, view_l)
         h_envs_r, h_envs_l = QuantumNaturalfPEPS.get_all_horizontal_envs(peps, env_top, env_down, S)
         
         Ok_Tensors = [QuantumNaturalfPEPS.get_rotator(i, j, peps, env_top, env_down, h_envs_r, h_envs_l) for j in 1:size(peps, 2)]

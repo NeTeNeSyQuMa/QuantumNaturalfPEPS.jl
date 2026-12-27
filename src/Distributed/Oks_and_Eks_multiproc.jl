@@ -5,15 +5,12 @@ function generate_Oks_and_Eks_multiproc(peps::AbstractPEPS, ham_op::TensorOperat
     n_threads = Distributed.remotecall_fetch(()->Threads.nthreads(), workers()[1])
 
     function Oks_and_Eks_(Θ::Vector{T}, sample_nr::Integer; kwargs2...) where T
-        if length(kwargs2) > 0
-            kwargs = merge(kwargs, kwargs2)
-        end
         # write!(peps, Θ)
         write!(peps, Θ[1:(length(Θ)-length(Parameters(trial_state)))])
         write!(trial_state, Θ[(length(Θ)-length(Parameters(trial_state))+1):end])
         @timeit timer "double_layer_envs" double_layer_update(peps) # update the double layer environments once for the peps
         prepare_sampling!(trial_state, peps) # once per call: the trial state builds its proposal for the new parameters
-        return @timeit timer "Oks_and_Eks" Oks_and_Eks_multiproc(peps, ham_op, sample_nr; trial_state=trial_state, timer, n_threads, kwargs...)
+        return @timeit timer "Oks_and_Eks" Oks_and_Eks_multiproc(peps, ham_op, sample_nr; trial_state=trial_state, timer, n_threads, kwargs..., kwargs2...)
     end
 
     function Oks_and_Eks_(peps_::Parameters{<:AbstractPEPS}, sample_nr::Integer; kwargs2...)
@@ -22,11 +19,8 @@ function generate_Oks_and_Eks_multiproc(peps::AbstractPEPS, ham_op::TensorOperat
             @timeit timer "double_layer_envs" double_layer_update(peps_)
         end
 
-        if length(kwargs2) > 0
-            kwargs = merge(kwargs, kwargs2)
-        end
         prepare_sampling!(trial_state, peps_) # once per call: the trial state builds its proposal for the new parameters
-        return @timeit timer "Oks_and_Eks" Oks_and_Eks_multiproc(peps_, ham_op, sample_nr; trial_state=trial_state, timer, n_threads, kwargs...)
+        return @timeit timer "Oks_and_Eks" Oks_and_Eks_multiproc(peps_, ham_op, sample_nr; trial_state=trial_state, timer, n_threads, kwargs..., kwargs2...)
     end
     return Oks_and_Eks_
 end
@@ -61,7 +55,7 @@ function Oks_and_Eks_multiproc(peps, ham_op, sample_nr; trial_state = IdentitySt
     contract_dims = Vector{Int}(undef, sample_nr_eff)
     
     if Oks === nothing
-        Oks = Matrix{eltype_}(undef, nr_parameters + length(Parameters(trial_state)), sample_nr_eff)
+        Oks = Matrix{eltype_}(undef, nr_parameters + nr_log_derivatives(trial_state), sample_nr_eff)
     end
 
     for (i, out_i) in collect(enumerate(out))

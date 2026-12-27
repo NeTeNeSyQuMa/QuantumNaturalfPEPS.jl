@@ -4,9 +4,6 @@ function generate_Oks_and_Eks_threaded(peps::AbstractPEPS, ham_op::TensorOperato
                                        double_layer_update=update_double_layer_envs!,
                                        kwargs...)
     function Oks_and_Eks_(Θ::Vector{T}, sample_nr::Integer; reset_double_layer=true, kwargs2...) where T
-        if length(kwargs2) > 0
-            kwargs = merge(kwargs, kwargs2)
-        end
         # write!(peps, Θ; reset_double_layer)
         write!(peps, Θ[1:(length(Θ)-length(Parameters(trial_state)))]; reset_double_layer)
         write!(trial_state, Θ[(length(Θ)-length(Parameters(trial_state))+1):end])
@@ -14,7 +11,7 @@ function generate_Oks_and_Eks_threaded(peps::AbstractPEPS, ham_op::TensorOperato
             @timeit timer "double_layer_envs" double_layer_update(peps) # update the double layer environments once for the peps
         end
         prepare_sampling!(trial_state, peps) # once per call: the trial state builds its proposal for the new parameters
-        return Oks_and_Eks_threaded(peps, ham_op, sample_nr; trial_state=trial_state, timer, kwargs...)
+        return Oks_and_Eks_threaded(peps, ham_op, sample_nr; trial_state=trial_state, timer, kwargs..., kwargs2...)
     end
     function Oks_and_Eks_(peps_::Parameters{<:AbstractPEPS}, sample_nr::Integer; reset_double_layer=false, kwargs2...)
         peps_ = peps_.obj
@@ -22,12 +19,9 @@ function generate_Oks_and_Eks_threaded(peps::AbstractPEPS, ham_op::TensorOperato
             @timeit timer "double_layer_envs" double_layer_update(peps_)
         end
         
-        if length(kwargs2) > 0
-            kwargs = merge(kwargs, kwargs2)
-        end
 
         prepare_sampling!(trial_state, peps_) # once per call: the trial state builds its proposal for the new parameters
-        return Oks_and_Eks_threaded(peps_, ham_op, sample_nr; trial_state = trial_state, timer, kwargs...)
+        return Oks_and_Eks_threaded(peps_, ham_op, sample_nr; trial_state = trial_state, timer, kwargs..., kwargs2...)
     end
     return Oks_and_Eks_
 end
@@ -46,48 +40,20 @@ function Oks_and_Eks_threaded(peps, ham_op, sample_nr; trial_state =IdentityStat
     k = ceil(Int, sample_nr / nr_threads)
     
     eltype_ = eltype(peps)
-    eltype_real = real(eltype_)
 
     if Oks === nothing
-        Oks = Array{eltype_, 3}(undef, nr_parameters + length(Parameters(trial_state)), k, nr_threads)
+        Oks = Array{eltype_, 3}(undef, nr_parameters + nr_log_derivatives(trial_state), k, nr_threads)
     elseif Oks isa AbstractArray
         if ndims(Oks) == 2
-            Oks = reshape(Oks, nr_parameters + length(Parameters(trial_state)), k, nr_threads)
+            Oks = reshape(Oks, nr_parameters + nr_log_derivatives(trial_state), k, nr_threads)
         end
     else
         error("Oks must be either nothing or a Array")
     end
-    samples = Matrix{Any}(undef, k, nr_threads)
-    Eks = Matrix{eltype_}(undef, k, nr_threads)
-    logψs = Matrix{Complex{eltype_real}}(undef, k, nr_threads)
-    logpcs = Matrix{eltype_real}(undef, k, nr_threads)
-    contract_dims = Matrix{Int}(undef, k, nr_threads)
     
     seed = rand(UInt)
-    Threads.@threads for i in 1:nr_threads
-        Random.seed!(seed + i)
-    #Curde fix for the unexpected inexact error
-        for j in 1:k
-            Ok = @view Oks[:, j, i]
-           _,O1,logψs[j, i],samples[j, i],O4,contract_dims[j, i] = Ok_and_Ek(peps, ham_op; trial_state=trial_state, Ok, kwargs...)
-            if eltype(O1) != eltype_
-            if abs(imag(O1))>10^-6
-           @warn "Large imaginary part detected"
-            end    
-           Eks[j, i] = real(O1)
-            else
-            Eks[j, i]=O1
-            end 
-            logpcs[j, i] = real(O4)
-            #_, Eks[j, i], logψs[j, i], samples[j, i], logpcs[j, i], contract_dims[j, i] = Ok_and_Ek(peps, ham_op; Ok, kwargs...)
-        end
-    end
-    Eks = reshape(Eks, :)
     Oks = reshape(Oks, size(Oks, 1), :)
-    logψs = reshape(logψs, :)
-    samples = reshape(samples, :)
-    logpcs = reshape(logpcs, :)
-    contract_dims = reshape(contract_dims, :)
+    Eks, logψs, samples, logpcs, contract_dims = sample_rows!(Oks, peps, ham_op, foreach_thread, nr_threads; trial_state=trial_state, seed, kwargs...)
     
     if importance_weights
         weights = compute_importance_weights(logψs, logpcs)
@@ -112,12 +78,9 @@ function generate_Oks_and_Eks_threaded(H_BdG_exact::Hermitian, H_BdG_func::Funct
                                        timer=TimerOutput(), kwargs...)
     if trial_state_type == GaussianState
         function Oks_and_Eks_(η::Vector{T}, sample_nr::Integer; kwargs2...) where T
-            if length(kwargs2) > 0
-                kwargs = merge(kwargs, kwargs2)
-            end
             # create the trial state from η
             GS = GaussianState(H_BdG_func, N; η=η, parity_sector=parity_sector, target_state=target_state)
-            return @timeit timer "Oks_and_Eks" Oks_and_Eks_threaded(GS, H_BdG_exact, sample_nr; timer, kwargs...)
+            return @timeit timer "Oks_and_Eks" Oks_and_Eks_threaded(GS, H_BdG_exact, sample_nr; timer, kwargs..., kwargs2...)
         end
         return Oks_and_Eks_
     end
@@ -135,18 +98,14 @@ function Oks_and_Eks_threaded(GS::GaussianState, H_BdG_exact::Hermitian, sample_
         Random.seed!(seed)
     end
 
-    nr_parameters = length(GS.η)
+    nr_parameters = nr_log_derivatives(GS)
     k = ceil(Int, sample_nr / nr_threads)
 
-    eltype_ = ComplexF64
-    eltype_real = real(eltype_)
-
     # read-only caches shared by all threads
-    amp_cache = @timeit timer "amp_cache_base" build_amplitude_cache(GS)
     SlaterConnections = @timeit timer "SlaterConnections" get_Slater_Ek_terms(H_BdG_exact)
 
     if Oks === nothing
-        Oks = Array{eltype_, 3}(undef, nr_parameters, k, nr_threads)
+        Oks = Array{eltype_Oks(GS), 3}(undef, nr_parameters, k, nr_threads)
     elseif Oks isa AbstractArray
         if ndims(Oks) == 2
             Oks = reshape(Oks, nr_parameters, k, nr_threads)
@@ -154,27 +113,10 @@ function Oks_and_Eks_threaded(GS::GaussianState, H_BdG_exact::Hermitian, sample_
     else
         error("Oks must be either nothing or a Array")
     end
-    samples = Matrix{Any}(undef, k, nr_threads)
-    Eks = Matrix{eltype_}(undef, k, nr_threads)
-    logψs = Matrix{Complex{eltype_real}}(undef, k, nr_threads)
-    logpcs = Matrix{eltype_real}(undef, k, nr_threads)
-    contract_dims = Matrix{Int}(undef, k, nr_threads)
 
     seed = rand(UInt)
-    Threads.@threads for i in 1:nr_threads
-        Random.seed!(seed + i)
-        for j in 1:k
-            Ok = @view Oks[:, j, i]
-            _, Eks[j, i], logψs[j, i], samples[j, i], logpcs[j, i], contract_dims[j, i] =
-                Ok_and_Ek(GS, H_BdG_exact; Ok, amp_cache, SlaterConnections, kwargs...)
-        end
-    end
-    Eks = reshape(Eks, :)
     Oks = reshape(Oks, size(Oks, 1), :)
-    logψs = reshape(logψs, :)
-    samples = reshape(samples, :)
-    logpcs = reshape(logpcs, :)
-    contract_dims = reshape(contract_dims, :)
+    Eks, logψs, samples, logpcs, contract_dims = sample_rows!(Oks, GS, H_BdG_exact, foreach_thread, nr_threads; SlaterConnections, seed, kwargs...)
 
     if importance_weights
         weights = compute_importance_weights(logψs, logpcs)

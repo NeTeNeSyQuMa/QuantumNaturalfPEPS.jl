@@ -13,7 +13,7 @@ function generate_double_layer_env_row(peps_row, sites, peps_double_env, maxdim;
     bra = noprime.(prime.(conj(peps_row)), sites') # TODO: Improve this
 
     E_mpo = MPO(peps_row .* bra)
-    E_mps = contract(E_mpo, peps_double_env.env; maxdim, cutoff) # This costs (D^2 * maxdim) ^ 3, expensive!
+    E_mps = contract_row(E_mpo, peps_double_env.env; maxdim, cutoff) # This costs (D^2 * maxdim) ^ 3, expensive!
 
     return Environment(E_mps, peps_double_env.f; normalize=true)
 end
@@ -40,6 +40,38 @@ function update_double_layer_envs!(peps::AbstractPEPS)
     peps.double_layer_envs = generate_double_layer_envs(peps) 
 end
 
+# The double layer below every row, with the spins of the next row left open: the boundary for a row that is drawn with a message
+# of the trial state (see `prepare_sampling!`). It is a vector of the environments, like the double layer without open spins.
+# tensors[i, j][t+1]: the rows i+1, ..., Lx at the column j with the spin t at the site (i+1, j). Legs: up (ket), left, right, up (bra).
+# The last row alone is not here, see `get_column`.
+struct OpenDoubleLayer{T} <: AbstractVector{Environment}
+    envs::Vector{Environment}
+    tensors::Matrix{NTuple{2,Array{T,4}}}
+end
+Base.size(layer::OpenDoubleLayer) = size(layer.envs)
+Base.getindex(layer::OpenDoubleLayer, i::Int) = layer.envs[i]
+
+# Every row lies on top of the double layer below it. An open spin has two values: the open rows get twice the dimension.
+function OpenDoubleLayer(peps::AbstractPEPS, envs::Vector{Environment})
+    Lx, Ly = size(peps)
+    T = mapreduce(eltype, promote_type, peps.tensors) # the tensors can have different number types
+    maxdim, cutoff = 2peps.double_contract_dim, peps.double_contract_cutoff
+    tensors = Matrix{NTuple{2,Array{T,4}}}(undef, Lx-2, Ly)
+    foreach_thread(Lx-2) do i
+        spins = [siteind(peps, i+1, j) for j in 1:Ly]
+        open_spins = sim.(spins)
+        # the delta gives the ket, the bra and the open leg the same spin
+        row = [peps[i+1, j] * delta(T, spins[j], spins[j]', open_spins[j]) * prime(conj(peps[i+1, j])) for j in 1:Ly]
+        layer = Environment(contract_row(MPO(row), envs[i+1].env; maxdim, cutoff)).env # normalized
+        for j in 1:Ly
+            up = commoninds(peps[i, j], peps[i+1, j])
+            both = as_array(layer[j], up, row_bonds(layer, j-1), row_bonds(layer, j), prime.(up), [open_spins[j]])
+            tensors[i, j] = (both[:, :, :, :, 1], both[:, :, :, :, 2])
+        end
+    end
+    return OpenDoubleLayer(envs, tensors)
+end
+
 ###########################################
 # Sampling
 ###########################################
@@ -52,7 +84,7 @@ function get_ket(peps, i, env_top=nothing)
         return ket
     end
     @assert env_top != nothing "env_top is not defined"
-    return contract(ket, env_top[i-1].env; maxdim=peps.sample_dim, cutoff=peps.sample_cutoff)
+    return contract_row(ket, env_top[i-1].env; maxdim=peps.sample_dim, cutoff=peps.sample_cutoff)
 end
 
 # calculates the unsampled contractions along a row (from right to left the sites are contracted along the physical Index)
@@ -105,6 +137,100 @@ function get_reduced_ρ(ket_j, bra_j, peps, i, j, E, sigma)
     return ρ_r, sigma
 end
 
+# The tensors of the column j of a row that is drawn, as a matrix. For the spin s of this row and the t-th value below it, the entry
+# [s+1, t] is the ket with the legs (left, down, right) and the double layer below it with the legs of `OpenDoubleLayer`. The double layer
+# gets the factor exp(-h σ) of the next row, which takes the field h of this site out of the message again
+function get_column(ket, peps, i, j, message, n_below)
+    Lx, Ly = size(peps)
+    layer = peps.double_layer_envs
+    left, right, spin = row_bonds(ket, j-1), row_bonds(ket, j), [siteind(peps, i, j)]
+    if i == Lx-1
+        # Both spins of a value are fixed and no row is below them: the ket and the last row are one layer, without a truncation. A
+        # truncated last row keeps the spins with a large |amplitude|² of the PEPS. Where they have almost no weight in the message,
+        # the rest of the sum was wrong or even negative.
+        last_row = peps[Lx, :]
+        left, right = [left; row_bonds(last_row, j-1)], [right; row_bonds(last_row, j)]
+        both = as_array(ket[j] * last_row[j], left, Index{Int}[], right, spin, [siteind(peps, Lx, j)])
+        factors = without_field(message.cache.start.field[row_major_site(Lx, j, Ly)])
+        return [(both[:, :, :, s, t], fill(factors[t], 1, 1, 1, 1)) for s in axes(both, 4), t in 1:2]
+    end
+    down, below = Index{Int}[], fill(ones(eltype(ket[j]), 1, 1, 1, 1), n_below) # nothing is below the last row
+    if i < Lx
+        down = commoninds(peps[i, j], peps[i+1, j])
+        below = without_field(message.cache.start.field[row_major_site(i+1, j, Ly)]) .* layer.tensors[i, j]
+    end
+    kets = as_array(ket[j], left, down, right, spin)
+    return [(ket_s, below_t) for ket_s in eachslice(kets; dims=4), below_t in below]
+end
+
+# E[:, a]: the contraction of the columns on one side of a row, if the next column has the value a. All open bonds are one leg.
+# Adds this next column, `column[a]` are its tensors. After that a product E * weights is the sum over its values a, for every value
+# of the column behind it
+function add_column(E, column; from_left)
+    return stack(enumerate(vec(column))) do (a, (ket, below))
+        from_left ? (ket = mirror(ket)) : (below = mirror(below))
+        vec(contract_column(view(E, :, a), ket, (below,), conj(ket)))
+    end
+end
+
+# One row of the PEPS before its spins are drawn. The PEPS is summed over the spins that are not drawn yet, with the weights that the
+# trial state gives them (its message). They form a chain of the columns: a column has the values a = 1 + s + k t, with the spin s of
+# this row, which has k values, and the spin t of the next row. The spins further below have equal weights. In the last row t is the
+# number of up spins up to this column, or a = 1 + s if this number is not fixed.
+struct UnsampledRow{K,C,R}
+    ket::K # the row with the sampled rows above
+    columns::C # columns[j][a]: the tensors of the column j with the value a (see `get_column`)
+    right::R # right[j][:, b]: the columns j+1, ..., Ly with the value b of the column j+1, summed over the values of the others
+    right_weights::Vector{Vector{Float64}} # the same sum of the weights alone, here with the field of step 4 (see `spin_weights`)
+end
+
+function UnsampledRow(ket, peps, i, message)
+    Ly = size(peps, 2)
+    chain = [column_links(message, j) for j in 1:Ly]
+    n_below = length(chain[1].alone) ÷ dim(siteind(peps, i, 1)) # so many values of a column have the same spin in this row
+    columns = [get_column(ket, peps, i, j, message, n_below) for j in 1:Ly]
+    right = Vector{Matrix{<:Number}}(undef, Ly) # the tensors of a row can have different number types
+    right_weights = Vector{Vector{Float64}}(undef, Ly)
+    right[Ly], right_weights[Ly] = ones(eltype(ket[1]), 1, 1), [1.0]
+    for j in Ly:-1:2
+        (; links, peps_links, alone) = chain[j] # links ./ alone: the weights of the values of the column j+1, given the value of the column j
+        E = add_column(right[j] * transpose(peps_links ./ alone), columns[j]; from_left=false)
+        right[j-1] = E ./ maximum(abs, E) # to avoid numerical issues
+        right_weights[j-1] = links ./ alone * right_weights[j]
+    end
+    return UnsampledRow(ket, columns, right, right_weights)
+end
+
+# The sampled columns of a row. `values`: the values that the next column can have. E[:, b]: the contraction of the sampled columns
+# for the value values[b] of the next one, the mean over the values a of the last of them with the weights links[a, b]
+function sampled_columns(E, links)
+    weights = sum(links; dims=1)
+    values = findall(>(0), vec(weights))
+    E = E * (links[:, values] ./ weights[:, values])
+    return (; values, E=E ./ maximum(abs, E)) # to avoid numerical issues
+end
+sampled_columns(row::UnsampledRow, message) = sampled_columns(ones(eltype(row.ket[1]), 1, 1), column_links(message, 0).links)
+
+# For every value of the spin of column j: the mean of |amplitude|² of the PEPS over the spins that are not drawn yet, up to a common
+# factor. The PEPS contains the field of step 4 already: the sum with the PEPS has the weights without it (`peps_links`). The sum of
+# the weights alone has them with the field, like the weight of the trial state in `sample_ρr`. The field of the site j itself is in both and cancels. The links to the next column know all spins
+# that are drawn so far. Those further to the right know only the rows above, because `row.right` is made once per row.
+# Also returned: a function that gives the sampled columns when the spin of column j is drawn
+function spin_weights(row::UnsampledRow, message, (; values, E), j)
+    (; links, peps_links) = column_links(message, j)
+    with_j = add_column(E, row.columns[j][values]; from_left=true)
+    of_peps = sum(peps_links[values, :] .* (transpose(with_j) * row.right[j]); dims=2)
+    of_message = links[values, :] * row.right_weights[j]
+    k = size(row.columns[j], 1)
+    with_spin = [findall(a -> mod1(a, k) == s, values) for s in 1:k]
+    weights = map(with_spin) do a
+        total = sum(of_message[a])
+        return total > 0 ? sum(of_peps[a]) / total : zero(eltype(of_peps)) # 0: this spin cannot lead to the fixed number of up spins
+    end
+    draw(s) = (a = with_spin[s+1]; sampled_columns(with_j[:, a], links[values[a], :]))
+    return weights, draw
+end
+
 row_major_site(i::Int, j::Int, Ly::Int) = (i - 1) * Ly + j
 col_major_site(i::Int, j::Int, Lx::Int) = i + (j - 1) * Lx
 
@@ -116,6 +242,7 @@ function sample_ρr(
     c;
     trial_state::AbstractTrialState=IdentityState(size(ρ_r, 1)),
     trial_sampling_cache=nothing,
+    trial_part=0,
 )
     # prepare prob vector for PEPS
     k = size(ρ_r, 1) 
@@ -145,7 +272,7 @@ function sample_ρr(
             "$(next_site(trial_sampling_cache)), got $current_site_key",
         ))
         p_trial .= projected_conditional_probabilities(trial_sampling_cache)
-    elseif trial_sampling_cache isa GaussianSchurSamplingCache
+    elseif trial_sampling_cache isa GaussianSamplingCache
         k == 2 || throw(DimensionMismatch(
             "Gaussian occupation sampling requires local dimension 2, got $k",
         ))
@@ -168,11 +295,17 @@ function sample_ρr(
     end
     
     p_final = p .* p_trial
+    if trial_part > 0
+        # With a message, a small part of the probability is that of the trial state alone (see `get_sample_with_message`). Not for a spin that the PEPS
+        # excludes: the amplitude would be zero, and the contractions that follow are not defined
+        alone = p_trial .* (p .> max(PROBABILITY_FLOOR, 100eps(T)) * maximum(p))
+        sum(alone) > 0 && (p_final .= (1 - trial_part) .* p_final ./ sum(p_final) .+ trial_part .* alone ./ sum(alone))
+    end
 
     i = sample_p(p_final, normalize=true)
     if trial_sampling_cache isa GutzwillerSamplingCache
         condition_projected_gaussian!(trial_sampling_cache, i - 1)
-    elseif trial_sampling_cache isa GaussianSchurSamplingCache
+    elseif trial_sampling_cache isa GaussianSamplingCache
         condition_gaussian!(trial_sampling_cache, i - 1)
     end
     return i-1, p_final[i]
@@ -182,6 +315,8 @@ _direct_sampling_cache(::AbstractTrialState, _) = nothing
 # one mode per PEPS site; parton states with several flavours per site keep the get_prob path
 _direct_sampling_cache(state::GaussianState, order) =
     state.n_flavours == 1 && length(order) == state.N ? GaussianSchurSamplingCache(state; order) : nothing
+_direct_sampling_cache(state::GaussianSuperposition, order) =
+    all(GS -> GS.n_flavours == 1 && length(order) == GS.N, state.states) ? GaussianSuperpositionSamplingCache(state; order) : nothing
 _direct_sampling_cache(state::FrozenTrialState, order) =
     _direct_sampling_cache(state.state, order)
 
@@ -203,58 +338,54 @@ end
 # the order in which get_sample draws the sites, as their column-major numbers
 _sampling_order(peps::AbstractPEPS) = [col_major_site(i, j, size(peps, 1)) for i in 1:size(peps, 1) for j in 1:size(peps, 2)]
 
-# largest field that a PEPS puts on a site of the proposal of the trial state
+# largest field that `peps_field` returns for a site, and largest lean of a tensor in `peps_lean`. With the message and a fixed number of
+# up spins `prepare_sampling!` shifts the field of all sites by the same number, so the field in the proposal can be larger
 const LARGEST_PEPS_FIELD = 5.0
 
 """
-    peps_field(peps; double_contract_dim=8)
+    peps_field(peps)
 
 The field of the PEPS alone on every site, in the order in which `get_sample` draws the sites: `h = log(m / (1 - m)) / 2`
 with the probability `m` of spin up on the site in the PEPS, with all other sites traced out. A trial state that is
 sampled together with the PEPS can put this field into its proposal (step 4, see `GutzwillerSamplingCache`).
 
-The probabilities need the double-layer environments of the PEPS from below and from above. The ones from above are
-those from below of the PEPS with its rows reversed. Both are contracted here with the dimension
-`double_contract_dim`; the environments of `peps` itself are not changed.
+The probabilities need the double-layer environments of the PEPS from below and from above. The ones from below are
+those of `peps`. The ones from above are those from below of the PEPS with its rows reversed, contracted here with the
+same dimension.
 
 The field is limited to `±$(LARGEST_PEPS_FIELD)`: a PEPS that fixes the spin of a site (a product state) would give
 an infinite field, and the truncated contraction can return a probability slightly outside of 0 to 1. Where the
 probability is not finite (the traced norm of the PEPS is zero or not finite), the field is `0`.
 """
-function peps_field(peps::AbstractPEPS; double_contract_dim=8)
-    function with_environments(tensors)
-        new = PEPS(tensors, peps.bond_dim; sample_dim=peps.sample_dim, contract_dim=peps.contract_dim, double_contract_dim)
-        update_double_layer_envs!(new)
-        return new
-    end
-    P = with_environments(peps.tensors)
-    R = with_environments(peps.tensors[end:-1:1, :])
-    Lx, Ly = size(P)
-    sites = siteinds(P)
+function peps_field(peps::AbstractPEPS)
+    below = peps.double_layer_envs
+    above = generate_double_layer_envs(PEPS(peps.tensors[end:-1:1, :], peps.bond_dim; peps.double_contract_dim, peps.double_contract_cutoff))
+    Lx, Ly = size(peps)
+    sites = siteinds(peps)
     h = zeros(Lx * Ly)
-    for i in 1:Lx
-        traced = ITensor[]
-        up = ITensor[]
-        for j in 1:Ly
-            s = sites[i, j]
-            ket = P.tensors[i, j]
-            bra = prime(conj(ket))
-            t = ket
-            i < Lx && (t *= P.double_layer_envs[i].env[j])
-            i > 1 && (t *= R.double_layer_envs[Lx-i+1].env[j])
-            push!(traced, t * noprime(bra, s'))
-            push!(up, t * bra * get_projector(0, s) * get_projector(0, s'))
+    foreach_thread(Lx) do i
+        bra = [prime(conj(peps[i, j])) for j in 1:Ly]
+        traced(j) = noprime(bra[j], sites[i, j]')
+        # Applies the tensors of column j to a vector, one after the other. Contracted with each other first, they would be
+        # a matrix with as many rows and as many columns as the vector has entries.
+        function apply_column(vector, j, bra_j)
+            i < Lx && (vector *= below[i].env[j])
+            vector *= peps[i, j]
+            i > 1 && (vector *= above[Lx-i+1].env[j])
+            return vector * bra_j
         end
         left = [ITensor(1.0)]
         for j in 1:Ly-1
-            push!(left, left[j] * traced[j])
+            push!(left, apply_column(left[j], j, traced(j)))
         end
         right = [ITensor(1.0)]
         for j in Ly:-1:2
-            pushfirst!(right, right[1] * traced[j])
+            pushfirst!(right, apply_column(right[1], j, traced(j)))
         end
         for j in 1:Ly
-            m = real(scalar(left[j] * up[j] * right[j]) / scalar(left[j] * traced[j] * right[j]))
+            s = sites[i, j]
+            ρ = apply_column(left[j], j, bra[j] * right[j]) # the density matrix of the site, not normalized
+            m = real(ρ[s=>1, s'=>1] / sum(ρ[s=>k, s'=>k] for k in 1:dim(s)))
             # no finite probability (the traced norm of the PEPS is zero or not finite): no preference, the field stays 0
             isfinite(m) || continue
             h[row_major_site(i, j, Ly)] = clamp(log(max(m, 0.0) / max(1 - m, 0.0)) / 2, -LARGEST_PEPS_FIELD, LARGEST_PEPS_FIELD)
@@ -263,23 +394,61 @@ function peps_field(peps::AbstractPEPS; double_contract_dim=8)
     return h
 end
 
+# How far the tensors of the PEPS lean to spin up: a factor exp(λ σ / 2) on every site adds λ
+function peps_lean(peps::AbstractPEPS)
+    lean(i, j) = log(norm(get_projected(peps, 0, i, j)) / norm(get_projected(peps, 1, i, j)))
+    return mean(clamp(lean(i, j), -LARGEST_PEPS_FIELD, LARGEST_PEPS_FIELD) for i in 1:size(peps, 1), j in 1:size(peps, 2))
+end
+
 """
-    prepare_sampling!(trial_state, peps; field=trial_state.peps_field)
+    prepare_sampling!(trial_state, peps; field=trial_state.peps_field, message=trial_state.peps_message)
 
 Prepares the trial state for drawing samples together with `peps`, once after the parameters of the two have
 changed. A [`GutzwillerProjectedState`](@ref) builds the start data of its sweeps here: with the field of the PEPS in
 them (`field=true`), without a field (`field=false`), or with a given field. A given field has one value per site, in
-the order in which `get_sample` draws the sites, as [`peps_field`](@ref) returns it. Other trial states need no
-preparation.
+the order in which `get_sample` draws the sites, as [`peps_field`](@ref) returns it. With `message=true` the double
+layer of `peps` is replaced by one with open spins (`OpenDoubleLayer`), which the message of the state needs, and the
+mean of the field is replaced by the lean of the PEPS (`peps_lean`) if the number of up spins is fixed. With
+`message=false` the open spins of an earlier call are taken out again. A `peps` without a double layer gets one here,
+with a warning. A later `update_double_layer_envs!` discards the open spins, so it has to come before this call. Other
+trial states need no preparation.
 
-Without this call the state draws without the field: `get_sample` then builds the start data when it first needs them.
+Call it again after every change of the parameters or of the settings, before another state is drawn with the same
+`peps`, and before the state is drawn with another PEPS. Without this call the state draws without the field:
+`get_sample` then builds the start data when it first needs them. As long as `peps` has open spins, every
+`GutzwillerProjectedState` draws with the message.
 """
 prepare_sampling!(::AbstractTrialState, peps; kwargs...) = nothing
 prepare_sampling!(state::FrozenTrialState, peps; kwargs...) = prepare_sampling!(state.state, peps; kwargs...)
-function prepare_sampling!(state::GutzwillerProjectedState, peps::AbstractPEPS; field::Union{Bool,AbstractVector{<:Real}}=state.peps_field)
+function prepare_sampling!(state::GutzwillerProjectedState, peps::AbstractPEPS; field::Union{Bool,AbstractVector{<:Real}}=state.peps_field, message::Bool=state.peps_message)
     h = field === true ? peps_field(peps) : field === false ? nothing : field
+    # With a fixed number of up spins a factor exp(λ σ / 2) on every site of the PEPS changes nothing in the state. The message knows this
+    # number only in the last row, so it needs this λ in place of the mean of the field
+    message && !isnothing(h) && _up_spins(state.parent, state.Nup) != UP_SPINS_NOT_FIXED && (h = h .- mean(h) .+ peps_lean(peps))
     set_sweep_start!(state, _sampling_order(peps), h)
+    envs = copy(peps.double_layer_envs) # a plain vector, also if the open spins of an earlier call are there
+    peps.double_layer_envs = message ? OpenDoubleLayer(peps, envs) : envs
     return nothing
+end
+
+# The contractions of a row in `get_sample` depend only on the spins of the rows above, which many samples share on small lattices
+# and in the first rows. The moves of `resample=true` depend only on all spins. `SharedRows` keeps both for all samples of one call
+# of a driver, that is for one set of parameters. An entry is kept when its spins are drawn for the second time, so there are never
+# more of one kind and row than half the samples.
+struct SharedRows
+    contractions::Dict{Tuple{Symbol,Matrix{Int}},Any}
+    lock::ReentrantLock
+end
+SharedRows() = SharedRows(Dict{Tuple{Symbol,Matrix{Int}},Any}(), ReentrantLock())
+
+share_row(contract, ::Nothing, key) = contract()
+function share_row(contract, shared_rows::SharedRows, key)
+    (; contractions) = shared_rows
+    drawn_before, contraction = lock(() -> (haskey(contractions, key), get!(contractions, key, nothing)), shared_rows.lock)
+    contraction === nothing || return contraction
+    contraction = contract() # without the lock: two threads may compute the same, which costs time but changes nothing
+    drawn_before && lock(() -> contractions[key] = contraction, shared_rows.lock)
+    return contraction
 end
 
 # generates a sample of a given peps along with pc and the top environments
@@ -287,23 +456,29 @@ end
     The sample has column-major ordering: S = [s1 s3; s2 s4] 
     vec(S) = [s1, s2, s3, s4] where s1 is the occupation of site (1,1), s2 of site (2,1), s3 of site (1,2) and s4 of site (2,2)
 =#
-function get_sample(peps::AbstractPEPS; mode::Symbol=:full, alg="densitymatrix", timer=TimerOutput(), trial_state::AbstractTrialState=IdentityState(dim(siteinds(peps)[1,1])))
+function get_sample(peps::AbstractPEPS; mode::Symbol=:full, alg="densitymatrix", timer=TimerOutput(), trial_state::AbstractTrialState=IdentityState(dim(siteinds(peps)[1,1])), shared_rows=nothing)
     S = Array{Int64}(undef, size(peps)) # uses row major ordering
     
     env_top = Array{Environment}(undef, size(peps, 1)-1)
     sites = siteinds(peps)
     ρ_r = ITensor()
     trial_sampling_cache = _direct_sampling_cache(trial_state, _sampling_order(peps))
+    if trial_sampling_cache isa GutzwillerSamplingCache && peps.double_layer_envs isa OpenDoubleLayer
+        return get_sample_with_message(peps, trial_sampling_cache; mode, alg, timer, trial_state, shared_rows)
+    end
     
     logpc = 0
     # we loop through every row (This uses row-major ordering)
     for i in 1:size(peps, 1)
         sigma = 1
-        ket = @timeit timer "env_sample" get_ket(peps, i, env_top)
-        bra = prime.(conj(ket[:]))
+        ket, bra, E = share_row(shared_rows, (:ket, S[1:i-1, :])) do
+            ket = @timeit timer "env_sample" get_ket(peps, i, env_top)
+            bra = prime.(conj(ket[:]))
 
-        # we then calculate the unsampled environment (in one row)
-        E = @timeit timer "env_row" calculate_unsampled_Env_row(ket, bra, peps, i, sites[i, :])
+            # we then calculate the unsampled environment (in one row)
+            E = @timeit timer "env_row" calculate_unsampled_Env_row(ket, bra, peps, i, sites[i, :])
+            return ket, bra, E
+        end
 
         # then we loop through the different sites in one row
         for j in 1:size(peps, 2)
@@ -340,10 +515,10 @@ function get_sample(peps::AbstractPEPS; mode::Symbol=:full, alg="densitymatrix",
         elseif mode === :full
             if i == 1
                 peps_projected_1 = get_projected(peps, S, 1, :)
-                @timeit timer "env_top" env_top[1] = generate_env_row(peps_projected_1, peps.contract_dim; alg, cutoff=peps.contract_cutoff)
+                @timeit timer "env_top" env_top[1] = share_row(() -> generate_env_row(peps_projected_1, peps.contract_dim; alg, cutoff=peps.contract_cutoff), shared_rows, (:env_top, S[1:1, :]))
             elseif i != size(peps, 1) 
                 peps_projected_row = get_projected(peps, S, i, :)
-                @timeit timer "env_top" env_top[i] = generate_env_row(peps_projected_row, peps.contract_dim; env_row_above=env_top[i-1], alg, cutoff=peps.contract_cutoff)
+                @timeit timer "env_top" env_top[i] = share_row(() -> generate_env_row(peps_projected_row, peps.contract_dim; env_row_above=env_top[i-1], alg, cutoff=peps.contract_cutoff), shared_rows, (:env_top, S[1:i, :]))
             end  
         end
     end
@@ -351,31 +526,58 @@ function get_sample(peps::AbstractPEPS; mode::Symbol=:full, alg="densitymatrix",
     return S, logpc, env_top
 end
 
+# `get_sample` with a message of the trial state (see `prepare_sampling!`)
+function get_sample_with_message(peps::AbstractPEPS, trial_sampling_cache; mode, alg, timer, trial_state, shared_rows)
+    Lx, Ly = size(peps)
+    S = Array{Int64}(undef, Lx, Ly)
+    env_top = Array{Environment}(undef, Lx-1)
+    # The truncated contraction of a row can by accident give a weight close to zero to a spin that is not rare. Configurations with
+    # it would almost never be drawn. On average one spin of a sample is therefore drawn from the trial state alone.
+    # Measured: this costs at most 0.005 of the share of effective samples on nine states from 6x6 to 12x12. On 3x3 and 2x4 with random
+    # parameters it costs 0.02 in the median and at most 0.11
+    trial_part = 1 / length(S)
+    logpc = 0
+    for i in 1:Lx
+        message = GutzwillerMessage(trial_sampling_cache, [[row_major_site(row, j, Ly) for row in i:min(i+1, Lx)] for j in 1:Ly])
+        row = share_row(shared_rows, (:ket, S[1:i-1, :])) do # together, because the bonds of the unsampled sites are those of ket
+            ket = @timeit timer "env_sample" get_ket(peps, i, env_top)
+            return @timeit timer "env_row" UnsampledRow(ket, peps, i, message)
+        end
+        sampled = sampled_columns(row, message)
+
+        for j in 1:Ly
+            weights, draw = spin_weights(row, message, sampled, j)
+            # draw the spin with these weights times those of the trial state
+            S[i, j], pc = sample_ρr(
+                Diagonal(Complex{real(eltype(peps))}.(weights)), # in the precision of the PEPS, for the check of the imaginary part
+                S,
+                i,
+                j;
+                trial_state,
+                trial_sampling_cache,
+                trial_part,
+            )
+            logpc += log(pc)
+            sampled = draw(S[i, j])
+        end
+
+        i == Lx && continue
+        if mode === :fast
+            bra = MPS((row.ket .* [get_projector(S[i, j], siteind(peps, i, j)) for j in 1:Ly]).data)
+            env_top[i] = Environment(bra, i == 1 ? 0. : env_top[i-1].f; normalize=true)
+        elseif mode === :full
+            env_top[i] = @timeit timer "env_top" share_row(shared_rows, (:env_top, S[1:i, :])) do
+                generate_env_row(get_projected(peps, S, i, :), peps.contract_dim; env_row_above=i == 1 ? nothing : env_top[i-1], alg, cutoff=peps.contract_cutoff)
+            end
+        end
+    end
+    return S, logpc, env_top
+end
+
 #= 
     Trial state variants
 =#
 
-
-# samples from ρ_r and updates pc
-function sample_ρr(GS::GaussianState, S, r, c, M_cache::OccupationProjectorCache)
-    n_measured = (r - 1) * size(S, 2) + c
-    site_idx = (c - 1) * size(S, 1) + r # true column-major linear index
-
-    # flip the occupation of the current site to compute the probabilities for both configurations
-    set_occ_projector_block!(M_cache.M_j, site_idx, 0)
-    p0 = get_prob!(GS, M_cache, n_measured)
-    set_occ_projector_block!(M_cache.M_j, site_idx, 1)
-    p1 = get_prob!(GS, M_cache, n_measured)
-
-    p_final = [p0, p1]
-
-    i = sample_p(p_final, normalize=true)
-
-    # update occ projector for drawn occupation
-    set_occ_projector_block!(M_cache.M_j, site_idx, i-1)
-
-    return i-1, p_final[i]
-end
 
 # generates a sample of a Gaussian state along with pc (sites in row-major order, conditional probabilities from GaussianSchurSamplingCache)
 function get_sample(GS::GaussianState; timer=TimerOutput())

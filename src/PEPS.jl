@@ -17,7 +17,7 @@ mutable struct PEPS <: AbstractPEPS
 
     mask::Matrix
 
-    function PEPS(tensors::Matrix{ITensor}, bond_dim::Integer; sample_dim=bond_dim, contract_dim=3*bond_dim, double_contract_dim=bond_dim,
+    function PEPS(tensors::Matrix{ITensor}, bond_dim::Integer; sample_dim=bond_dim, contract_dim=3*bond_dim, double_contract_dim=max(bond_dim, 4),
                                                                sample_cutoff=1e-13, contract_cutoff=1e-13, double_contract_cutoff=1e-13,
                                                                shift=false, show_warning=false, mask=ones(size(tensors)))
         peps = new(tensors, nothing, bond_dim, sample_dim, sample_cutoff, contract_dim, contract_cutoff, double_contract_dim, double_contract_cutoff, show_warning, mask)
@@ -82,9 +82,7 @@ end
 all_params(peps::AbstractPEPS) = peps.tensors[:]
 function set_params!(peps::AbstractPEPS, tensors)
     peps.tensors = reshape(tensors, size(peps.tensors))
-    if !all(peps.tensors[:] .=== tensors[:])
-        peps.double_layer_envs = nothing
-    end
+    peps.double_layer_envs = nothing
 end
 
 Base.convert(::Type{Vector}, peps::AbstractPEPS; kwargs...) = vec(peps; kwargs...)
@@ -364,9 +362,12 @@ function ITensors.siteind(peps::AbstractPEPS, i, j)
     elseif Ly == 1
         return uniqueind(peps[i,j], peps[i%Lx+1, j], peps[(i-2+Lx)%Lx+1, j])
     end
-    si = uniqueind(peps[i,j], peps[i%Lx+1, j], peps[(i-2+Lx)%Lx+1, j], peps[i,j%Ly + 1], peps[i, (j-2+Ly)%Ly+1])
-    @assert si !== nothing
-    return si
+    # the index that no neighbour has, as `uniqueind` finds it, but without its many small arrays: every sample asks for it often
+    neighbours = (peps[i%Lx+1, j], peps[(i-2+Lx)%Lx+1, j], peps[i,j%Ly + 1], peps[i, (j-2+Ly)%Ly+1])
+    for index in inds(peps[i,j])
+        any(neighbour -> hasind(neighbour, index), neighbours) || return index
+    end
+    error("the tensor at ($i, $j) has no physical index")
 end
 
 sitedims(peps::AbstractPEPS) = [dim(siteind(peps, i, j)) for i in 1:size(peps, 1), j in 1:size(peps, 2)]
@@ -409,6 +410,22 @@ end
 
 get_projected(peps::AbstractPEPS, Sij::Int64, i::Int64, j::Int64) = peps[i,j] * get_projector(Sij, siteind(peps, i, j))
 get_projected(peps::AbstractPEPS, S::Matrix{Int64}) = get_projected(peps, S, :, :)
+
+# The PEPS as the samples of one batch read it. They need the site indices and the projected tensors many times, and the
+# parameters do not change meanwhile: both are computed once here, the tensors for every spin. Nobody may change them.
+struct ProjectedPEPS{P<:AbstractPEPS} <: AbstractPEPS
+    peps::P
+    siteinds::Matrix{Index{Int64}}
+    projected::Matrix{Vector{ITensor}} # projected[i, j][spin + 1]
+end
+function ProjectedPEPS(peps::AbstractPEPS)
+    sites = siteinds(peps)
+    projected = [[get_projected(peps, spin, site[1], site[2]) for spin in 0:dim(sites[site])-1] for site in CartesianIndices(sites)]
+    return ProjectedPEPS(peps, sites, projected)
+end
+Base.getproperty(peps::ProjectedPEPS, name::Symbol) = getproperty(getfield(peps, :peps), name)
+ITensors.siteind(peps::ProjectedPEPS, i, j) = getfield(peps, :siteinds)[i, j]
+get_projected(peps::ProjectedPEPS, Sij::Int64, i::Int64, j::Int64) = getfield(peps, :projected)[i, j][Sij+1]
 
 function contract_peps_exact(peps)
     x = 1

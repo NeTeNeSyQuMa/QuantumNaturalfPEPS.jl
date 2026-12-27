@@ -6,9 +6,6 @@ function generate_Oks_and_Eks_multiproc_sharedarrays(peps::AbstractPEPS, ham_op:
     n_threads = Distributed.remotecall_fetch(()->Threads.nthreads(), workers()[1])
     # this function will be called when QuantumNaturalGradient.evolve is passed θ = convert(Vector, peps)
     function Oks_and_Eks_(Θ::Vector{T}, sample_nr::Integer; kwargs2...) where T
-        if length(kwargs2) > 0
-            kwargs = merge(kwargs, kwargs2)
-        end
         # write!(peps, Θ; reset_double_layer)
         write!(peps, Θ[1:(length(Θ)-length(Parameters(trial_state)))]; reset_double_layer)
         write!(trial_state, Θ[(length(Θ)-length(Parameters(trial_state))+1):end])
@@ -19,7 +16,7 @@ function generate_Oks_and_Eks_multiproc_sharedarrays(peps::AbstractPEPS, ham_op:
 
         prepare_sampling!(trial_state, peps) # once per call: the trial state builds its proposal for the new parameters
         return @timeit timer "Oks_and_Eks" Oks_and_Eks_multiproc_sharedarrays(peps, ham_op, sample_nr;
-                                                               trial_state=trial_state, timer=timer, n_threads=n_threads, kwargs...)
+                                                               trial_state=trial_state, timer=timer, n_threads=n_threads, kwargs..., kwargs2...)
     end
     # this function will be called when QuantumNaturalGradient.evolve is passed θ = QuantumNaturalGradient.Parameters(peps)
     function Oks_and_Eks_(peps_::Parameters{<:AbstractPEPS}, sample_nr::Integer; kwargs2...)
@@ -29,12 +26,9 @@ function generate_Oks_and_Eks_multiproc_sharedarrays(peps::AbstractPEPS, ham_op:
             @timeit timer "double_layer_envs" double_layer_update(peps_)
         end
 
-        if length(kwargs2) > 0
-            kwargs = merge(kwargs, kwargs2)
-        end
         prepare_sampling!(trial_state, peps_) # once per call: the trial state builds its proposal for the new parameters
         return @timeit timer "Oks_and_Eks" Oks_and_Eks_multiproc_sharedarrays(peps_, ham_op, sample_nr;
-                                                               trial_state=trial_state, timer=timer, n_threads=n_threads, kwargs...)
+                                                               trial_state=trial_state, timer=timer, n_threads=n_threads, kwargs..., kwargs2...)
     end
     return Oks_and_Eks_
 end
@@ -58,7 +52,7 @@ function Oks_and_Eks_multiproc_sharedarrays(peps, ham_op, sample_nr; trial_state
     @assert Oks === nothing || Oks isa SharedArray
 
     if Oks === nothing
-        Oks = SharedArray{eltype_}( (nr_parameters + length(Parameters(trial_state)), sample_nr_eff), pids=workers())
+        Oks = SharedArray{eltype_}( (nr_parameters + nr_log_derivatives(trial_state), sample_nr_eff), pids=workers())
     end
 
     # TODO: Send ham_op only once through the network
@@ -115,12 +109,9 @@ function generate_Oks_and_Eks_multiproc_sharedarrays(H_BdG_exact::Hermitian, H_B
         n_threads = Distributed.remotecall_fetch(()->Threads.nthreads(), workers()[1])
 
         function Oks_and_Eks_(η::Vector{T}, sample_nr::Integer; kwargs2...) where T
-            if length(kwargs2) > 0
-                kwargs = merge(kwargs, kwargs2)
-            end
             # create the trial state from η
             GS = GaussianState(H_BdG_func, N; η=η, parity_sector=parity_sector, target_state=target_state)
-            return @timeit timer "Oks_and_Eks" Oks_and_Eks_multiproc_sharedarrays(GS, H_BdG_exact, sample_nr; timer, n_threads, kwargs...)
+            return @timeit timer "Oks_and_Eks" Oks_and_Eks_multiproc_sharedarrays(GS, H_BdG_exact, sample_nr; timer, n_threads, kwargs..., kwargs2...)
         end
         return Oks_and_Eks_
     end
@@ -138,7 +129,7 @@ function Oks_and_Eks_multiproc_sharedarrays(GS::GaussianState, H_BdG_exact::Herm
     k_thread = ceil(Int, k / n_threads)
     k_eff = k_thread * n_threads
     sample_nr_eff = k_eff * nr_procs
-    nr_parameters = length(GS.η)
+    nr_parameters = nr_log_derivatives(GS)
 
     seed = rand(UInt)
     eltype_ = ComplexF64
@@ -148,7 +139,7 @@ function Oks_and_Eks_multiproc_sharedarrays(GS::GaussianState, H_BdG_exact::Herm
     @assert Oks === nothing || Oks isa SharedArray
 
     if Oks === nothing
-        Oks = SharedArray{eltype_}((nr_parameters, sample_nr_eff), pids=workers())
+        Oks = SharedArray{eltype_Oks(GS)}((nr_parameters, sample_nr_eff), pids=workers())
     end
 
     out = []

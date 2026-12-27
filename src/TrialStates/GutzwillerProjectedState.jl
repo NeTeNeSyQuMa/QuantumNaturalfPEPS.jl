@@ -23,10 +23,10 @@
       with the covariance matrix Γ of its 4N Majorana modes (see `_covariance_matrix`). G is real and antisymmetric
       for every GS, also for one with complex parameters, and G² = -1. The site at the position k has the modes 4k-3
       to 4k: two of its up parton and two of its down parton. The weights are Pfaffians, and the probability of a pair
-      of sites is a Pfaffian of an 8 × 8 block, so this picture is slower. (The Γ of the project report has no factor
-      1/2: it is this G, up to the convention for the signs of its entries.)
-    Both pictures take the same steps. The section "Proposal: shared steps" holds what they share, and each of the two
-    sections after it supplies the same list of functions for its picture.
+      of sites is a Pfaffian of an 8 × 8 block, so this picture is about 5 times slower. (The Γ of the project report
+      has no factor 1/2: it is this G, up to the convention for the signs of its entries.)
+    Both pictures take the same steps with the same code. They differ in the block of one site (2 × 2 or 4 × 4): the
+    section "Proposal: the block of one site" holds the few functions of such blocks that every picture supplies.
 
     The proposal of the direct sampling. The spins are drawn site by site. At the position k the proposal gives a
     weight to spin up and to spin down:
@@ -35,18 +35,25 @@
                        × factor F_k from the sites not drawn yet.
 
     The exact conditional probability of the GWGS would need the probability that all sites not drawn yet hold exactly
-    one parton, which has no closed form. Four steps replace it:
-    1. The tilt (`tilt_gaussian_state`). Before the sweep the GS is multiplied by an operator on every site that does
-       not change the projected state, such that every site holds one parton on average.
-    2. The factor F_k (`_strongest_pairs`, `_log_pair_factor!`). It estimates the probability above from single sites
-       and from pairs of sites: every site with the partners it is correlated with most strongly.
-    3. The tilt update (`_update_tilt!`; in the Majorana picture inside `_evaluate_candidate!`). After a spin is
-       fixed, the tilt of the few undrawn sites that are furthest from one parton on average is corrected by one
-       Newton step.
-    4. The field (`peps_field`, `_with_field`). A PEPS that is sampled together with the GWGS prefers one of the two
-       spins on every site. This is put into the GS before the sweep as a field per site. The weight of a spin
+    one parton, which has no closed form. Three steps replace it, and two more are for a PEPS that is sampled with the GWGS:
+    1. The tilt (`tilt_gaussian_state`, setting `tilt`). Before the sweep the GS is multiplied by an operator on every
+       site that does not change the projected state, such that every site holds one parton on average.
+    2. The factor F_k (`_strongest_pairs`, `_log_pair_factor!`, setting `partners_per_site`). It estimates the
+       probability above from single sites and from pairs of sites: every site with the partners it is correlated with
+       most strongly.
+    3. The tilt update (`_update_tilt!`, setting `tilt_update_sites`). After a spin is fixed, the tilt of the few
+       undrawn sites that are furthest from one parton on average is corrected by one Newton step.
+    4. The field (`_with_field`, setting `peps_field`). A PEPS that is sampled together with the GWGS prefers one of
+       the two spins on every site. This is put into the GS before the sweep as a field per site. The weight of a spin
        divides the field of its own site out again, because the PEPS already contains this site itself.
-    All four change only how the samples are drawn. The amplitudes of the state and the importance weights stay exact.
+    5. The message (`column_links`, setting `peps_message`). The PEPS weighs a spin with its |amplitude|², summed over all
+       spins that are not drawn yet. Without the message they all have the same weight in this sum. With it the spins of
+       the row that is drawn and of the next row have the weights that the GS gives them, as a chain: the spins of a
+       column depend on those of the columns next to it. The field of step 4 is taken out of these weights, because the
+       PEPS contains it already. The sum is divided by the sum of the weights alone, with the field in them. On average one
+       spin of a sample is drawn with the steps 1 to 4 alone, because the truncated sum of the PEPS can be wrong for a spin
+       (see `get_sample`).
+    All five change only how the samples are drawn. The amplitudes of the state and the importance weights stay exact.
 
     The tilt operator. The isospin of a site is τ = ψ† σ ψ with ψ = (f_↑, f†_↓) and the Pauli matrices σ:
     τ_z = n_↑ + n_↓ - 1 counts the partons, τ_x and τ_y create and remove a pair of partons on the site. The isospin is
@@ -57,13 +64,12 @@
     with any real vectors λ_l does not change the projected state: this is the tilt. The code uses this sign
     everywhere. The project report writes exp(+λ·τ/2), so its λ has the opposite sign. For a real GS only τ_z and τ_x
     have a mean, and τ_y decouples from them: the real code of the particle-hole picture uses two components, its
-    complex code and the Majorana picture all three. The Majorana picture measures T = -τ and writes the same operator
-    as exp(λ·T/2) (see its `_with_tilt`).
+    complex code and the Majorana picture all three.
 
     The data of a sweep. `build_sweep_start` builds the GS as it enters a sweep (field, tilt, order of the sites, pairs
     of F_k) as a `GutzwillerSweepStart`. It is never changed afterwards, all threads read it, and the state keeps it
-    until the next `write!`, or until a sample asks for another order of the sites or for other settings. Every sample makes its own `GutzwillerSamplingCache` from it, with the work space of its
-    picture (`ParticleHoleWork` or `MajoranaWork`).
+    until the next `write!`, or until a sample asks for another order of the sites or for other settings. Every sample
+    makes its own `GutzwillerSamplingCache` from it, with its own work space (`SweepWork`).
 =#
 
 ###########################################################################################################
@@ -78,10 +84,10 @@
 # 3 partners give less, because pairs that overlap correct the same correlation several times.
 const DEFAULT_PARTNERS_PER_SITE = 3
 
-# Sites of the tilt update after every drawn spin (step 3). Measured at 12x12 before the sweep was made faster: with
-# a PEPS the share of effective samples rises from 30.7 % to 40.1 %, for 8 ms more per sample of 80 to 85 ms. For the
-# state alone the sweep is the whole cost, and fewer sites give more effective samples per second: 84 with 0 sites
-# and 74 with 1 site against 49 with 3 sites.
+# Sites of the tilt update after every drawn spin (step 3). Measured at 12x12 before the sweep was made faster and
+# without the message (step 5): with a PEPS the share of effective samples rises from 30.7 % to 40.1 %, for 8 ms more per
+# sample of 80 to 85 ms. For the state alone the sweep is the whole cost, and fewer sites give more effective samples per
+# second: 84 with 0 sites and 74 with 1 site against 49 with 3 sites.
 const DEFAULT_TILT_UPDATE_SITES = 3
 
 # Smallest gap of the partons in units of the width of their spectrum, and largest pairing that counts as none, in
@@ -97,10 +103,9 @@ const DEFAULT_GAP_TOLERANCE = 1e-8
 const SZ_CONSERVATION_TOLERANCE = 1e-12
 
 # A Fermi level below this share of the width of the spectrum counts as zero. A Hamiltonian with particle-hole
-# symmetry has its Fermi level at zero, and rounding must not shift it. Measured when the removal of this constant
-# was tried (4x4 and 6x6, hopping only): without it the Fermi level is of the order of rounding, the orbitals of the
-# degenerate levels come out in another basis, and every amplitude changes by one common phase. The projected state
-# is the same, but its numbers are not, so the constant stays.
+# symmetry has its Fermi level at zero, and rounding must not shift it. Without this constant (measured at 4x4 and 6x6,
+# hopping only) the orbitals of the degenerate levels come out in another basis, and every amplitude changes by one
+# common phase.
 const _ZERO_FERMI_LEVEL = 1e-12
 
 # `target_Sz` of a Gaussian state must give a whole number of up spins. It is a multiple of 1/2 up to rounding: this
@@ -108,10 +113,6 @@ const _ZERO_FERMI_LEVEL = 1e-12
 const SECTOR_ROUNDING_TOLERANCE = 1e-8
 
 # ---- parameters and log-derivatives ----
-
-# Largest imaginary part that `write!` drops from parameters that must stay real, in units of the norm of the
-# parameters (at least 1). Only the rounding of an optimizer is this small.
-const REAL_PARAMETER_TOLERANCE = 1e-12
 
 # Largest imaginary part of a log-derivative that counts as rounding when the log-derivatives go into a real vector,
 # in units of the largest log-derivative (at least 1). Measured for a real GS that does not conserve Sz: 7e-16.
@@ -141,6 +142,9 @@ const TILT_WARNING_THRESHOLD = 1e-5
 # A spin whose probability in the GS (with tilt and field) is below this floor gets no weight and cannot be drawn,
 # although its amplitude need not be zero. Measured: nothing is lost for an ordinary GS, 3e-10 to 4e-9 of the weight
 # if one site is almost empty, and a GS with fewer than 1e-13 partons on a site cannot be sampled at all. Not tuned.
+# The probabilities of the message (step 5) are raised to this floor instead, because the message divides by them. And
+# `sample_ρr` counts a spin as excluded by the PEPS if its weight there is below this share of the weight of the other spin
+# (with 32-bit numbers below 100 eps of it, which is more).
 const PROBABILITY_FLOOR = 1e-13
 
 # Smallest probability of one parton on a site, and on both sites of a pair, that the factor F_k uses. It keeps the
@@ -178,20 +182,15 @@ const UP_SPINS_NOT_FIXED = -1
 
 # ---- speed only: every value gives the same samples up to rounding ----
 
-# Rank of the changes that are collected before they are applied to the correlation matrix in one step (particle-hole
-# picture). Every read of a column pays for all collected changes, and the flush costs the same per unit of rank at
-# every rank. Measured per sweep for the ranks 8 / 16 / 32 / 64 / 256: 1.27 / 1.29 / 1.35 / 1.53 / 2.47 ms at 8x8 and
-# 7.04 / 6.93 / 7.32 / 8.27 / 13.3 ms at 12x12.
-const PARTICLE_HOLE_PENDING_RANK = 16
+# Rank of the changes that are collected before they are applied to the matrix of the sweep in one step. Every read of a
+# column pays for all collected changes, and the flush costs the same per unit of rank at every rank. Measured per
+# sweep at 12x12 for the ranks 16 / 32 / 48: 6.49 / 6.52 / 6.73 ms in the particle-hole picture and 32.7 / 31.0 / 33.2 ms
+# in the Majorana picture, where one site alone has the rank 16.
+const PENDING_RANK = 16
 
-# Number of column blocks of the flush of the particle-hole picture. With more blocks less of the upper triangle is
-# computed for nothing, and every block is one more product. Measured: 4 and 8 blocks are equally fast at 8x8 and at
-# 12x12.
+# Number of column blocks of the flush. With more blocks less of the upper triangle is computed for nothing, and every
+# block is one more product. Measured in the particle-hole picture: 4 and 8 blocks are equally fast at 8x8 and at 12x12.
 const FLUSH_COLUMN_BLOCKS = 4
-
-# Number of waiting rows of the Majorana picture after which they are added to its matrix. Measured per sweep at 8x8
-# for 32 / 96 / 384 rows: 14.0 / 13.4 / 24.0 ms.
-const MAJORANA_PENDING_RANK = 96
 
 ###########################################################################################################
 # The state
@@ -232,21 +231,20 @@ The samples of the last two are drawn in the Majorana picture (a `MajoranaSampli
 and is slower. A state from bare orbitals has no parameters: `H_BdG_func` is `nothing` and `η` is empty. Use
 `FrozenTrialState` to keep the parameters of a state fixed in an optimization.
 
-The samples are drawn from a proposal with four steps (see [`GutzwillerSamplingCache`](@ref)). Four settings switch
-the steps. They change how the samples are drawn and never the state:
-- `tilt::Bool`: Whether the GS is tilted before the sweep, so that every site holds one parton on average (step 1).
-- `peps_field::Bool`: Whether a PEPS that is sampled with the state puts its field into the GS (step 4, see
-  [`prepare_sampling!`](@ref) and [`peps_field`](@ref)).
-- `partners_per_site::Int`: With how many partners every site forms a pair in the factor `F_k` (step 2). `0` leaves
-  the factor out. The default is $(DEFAULT_PARTNERS_PER_SITE): more partners gave less on the flux state of the
-  triangular lattice, because pairs that overlap correct the same correlation several times.
-- `tilt_update_sites::Int`: On how many undrawn sites the tilt is corrected after every drawn spin (step 3). `0` for
-  none. The default is $(DEFAULT_TILT_UPDATE_SITES): with a PEPS it raised the share of effective samples from 30.7 %
-  to 40.1 % at 12x12. For the state alone `0` or `1` gives more effective samples per second, because the sweep is
-  then several times faster.
+The samples are drawn from a proposal with five steps, which are explained at the top of this file. Five settings
+switch the steps. They change how the samples are drawn and never the state:
+- `tilt::Bool`: Step 1, the tilt before the sweep.
+- `partners_per_site::Int`: Step 2, the number of partners of every site in the factor `F_k`. `0` leaves the factor
+  out. The default is $(DEFAULT_PARTNERS_PER_SITE).
+- `tilt_update_sites::Int`: Step 3, the number of undrawn sites whose tilt is corrected after every drawn spin. `0` for
+  none. The default is $(DEFAULT_TILT_UPDATE_SITES), which pays off next to a PEPS. For the state alone `0` or `1` gives
+  more effective samples per second.
+- `peps_field::Bool`: Step 4, the field of a PEPS that is sampled with the state (see [`prepare_sampling!`](@ref) and
+  [`peps_field`](@ref)).
+- `peps_message::Bool`: Step 5, the message of the state to this PEPS (see [`prepare_sampling!`](@ref)).
 A changed `tilt`, `partners_per_site` or `tilt_update_sites` counts from the next sample on: its sweep is built anew,
 without the field of a PEPS until [`prepare_sampling!`](@ref) is called again. The same holds for a sample that is drawn
-in another order of the sites. A changed `peps_field` counts from the next call of `prepare_sampling!`.
+in another order of the sites. A changed `peps_field` or `peps_message` counts from the next call of `prepare_sampling!`.
 
 # Fields
 - `H_BdG_func::Union{Nothing,Function}`: The function to construct the Hamiltonian of the partons as BdG matrix in the Dirac basis (qp-ordered), as for a `GaussianState`. `nothing` for bare orbitals.
@@ -255,9 +253,9 @@ in another order of the sites. A changed `peps_field` counts from the next call 
 - `Nup::Union{Nothing,Int}`: The number of up spins. The amplitude of every other configuration is zero. `nothing` for no restriction.
 - `fixed_sz::Bool`: Whether the GS is the lowest state with `Nup` up partons (from a Gaussian state with `target_Sz`) and not the ground state of all sectors.
 - `gap_tolerance::Float64`: The smallest gap of the partons, in units of the width of their spectrum. A pairing below this size, in units of the largest entry of the Hamiltonian, counts as no pairing.
-- `hamiltonian_derivatives::Vector{Vector{Tuple{Int,Int,ComplexF64}}}`: For every parameter `ηᵢ` the nonzero entries `(row, column, value)` of `∂H_BdG/∂ηᵢ`, for the log-derivatives.
+- `hamiltonian_derivatives::HamiltonianDerivatives`: For every parameter `ηᵢ` the nonzero entries `(row, column, value)` of `∂H_BdG/∂ηᵢ`, for the log-derivatives. For complex parameters those of `∂H_BdG/∂Re ηᵢ` for all `i`, then those of `∂H_BdG/∂Im ηᵢ`.
 - `parent::AbstractGutzwillerParent`: The GS of the partons, not tilted. It can be set by hand before the first sample; the picture of the sampling follows its kind. A `parent` that is set after a sample or after `prepare_sampling!` is not noticed by the sampling until the next `write!`.
-- `tilt::Bool`, `partners_per_site::Int`, `tilt_update_sites::Int`, `peps_field::Bool`: The four settings of the proposal, see above.
+- `tilt::Bool`, `partners_per_site::Int`, `tilt_update_sites::Int`, `peps_field::Bool`, `peps_message::Bool`: The five settings of the proposal, see above.
 - `sweep_start::Union{Nothing,AbstractGutzwillerSweepStart}`: The GS at the beginning of a sweep, for one order of the sites (a [`GutzwillerSweepStart`](@ref)). It is built when it is first needed and discarded by every `write!` (see [`prepare_sampling!`](@ref)). Several threads read it while they draw samples, so it is an atomic field.
 
 """
@@ -268,12 +266,13 @@ mutable struct GutzwillerProjectedState <: AbstractTrialState
     Nup::Union{Nothing,Int} # fixed number of up spins, or nothing
     fixed_sz::Bool # the GS is the lowest state with Nup up partons, not the ground state of all sectors
     gap_tolerance::Float64 # smallest relative gap of the partons, and largest relative pairing that counts as none
-    hamiltonian_derivatives::Vector{Vector{Tuple{Int,Int,ComplexF64}}} # nonzero entries of ∂H_BdG/∂ηᵢ
+    hamiltonian_derivatives::HamiltonianDerivatives # nonzero entries of ∂H_BdG/∂ηᵢ (complex η: ∂/∂Re ηᵢ, then ∂/∂Im ηᵢ)
     parent::AbstractGutzwillerParent # the GS of the partons, not tilted
     tilt::Bool # steps of the proposal: tilt before the sweep,
     partners_per_site::Int # partners of every site in the factor F_k,
     tilt_update_sites::Int # sites of the tilt update,
-    peps_field::Bool # and the field of a PEPS that is sampled with the state
+    peps_field::Bool # the field of a PEPS that is sampled with the state,
+    peps_message::Bool # and the message to this PEPS
     @atomic sweep_start::Union{Nothing,AbstractGutzwillerSweepStart} # the GS at the beginning of a sweep, for one order of the sites
 end
 
@@ -281,47 +280,29 @@ end
 # checks the settings of the proposal and that calls the constructor of the struct. A new state has no start data of
 # a sweep yet.
 function _gutzwiller_state(
-    H_BdG_func::Union{Nothing,Function},
-    η::AbstractVector{<:Number},
-    N::Int,
-    parent::AbstractGutzwillerParent;
-    Nup::Union{Nothing,Integer},
-    fixed_sz::Bool,
-    gap_tolerance::Real,
-    hamiltonian_derivatives::Vector{Vector{Tuple{Int,Int,ComplexF64}}},
-    tilt::Bool,
-    partners_per_site::Integer,
-    tilt_update_sites::Integer,
-    peps_field::Bool,
+    H_BdG_func, η, N, parent;
+    Nup, fixed_sz, gap_tolerance, hamiltonian_derivatives, tilt, partners_per_site, tilt_update_sites, peps_field, peps_message,
 )
     partners_per_site >= 0 || throw(ArgumentError("partners_per_site must not be negative, got $partners_per_site"))
     tilt_update_sites >= 0 || throw(ArgumentError("tilt_update_sites must not be negative, got $tilt_update_sites"))
     return GutzwillerProjectedState(
-        H_BdG_func,
-        η,
-        N,
-        Nup,
-        fixed_sz,
-        gap_tolerance,
-        hamiltonian_derivatives,
-        parent,
-        tilt,
-        partners_per_site,
-        tilt_update_sites,
-        peps_field,
-        nothing,
+        H_BdG_func, η, N, Nup, fixed_sz, gap_tolerance, hamiltonian_derivatives, parent,
+        tilt, partners_per_site, tilt_update_sites, peps_field, peps_message, nothing,
     )
 end
 
 """
     GutzwillerProjectedState(gaussian_state::GaussianState; Nup=nothing, gap_tolerance=$(DEFAULT_GAP_TOLERANCE),
                              tilt=true, partners_per_site=$(DEFAULT_PARTNERS_PER_SITE),
-                             tilt_update_sites=$(DEFAULT_TILT_UPDATE_SITES), peps_field=true)
+                             tilt_update_sites=$(DEFAULT_TILT_UPDATE_SITES), peps_field=true, peps_message=true)
 
 Gutzwiller projection of a Gaussian state of `2N` parton modes in the interleaved basis `(1↑, 1↓, 2↑, 2↓, ...)`.
 The state takes over the Hamiltonian of the Gaussian state and a copy of its parameters, which stay variational.
+A complex parameter counts as two real parameters in the log-derivatives and in the optimization, because the amplitudes
+depend on it and on its complex conjugate. It stays one complex number in `η`, `Parameters` and `write!`. Next to complex
+parameters the PEPS must be complex.
 
-The last four keywords are the settings of the proposal from which the samples are drawn (see
+The last five keywords are the settings of the proposal from which the samples are drawn (see
 [`GutzwillerProjectedState`](@ref)). They do not change the state.
 
 A Gaussian state without `target_Sz` must have no quasiparticle (`occ_ref == 0`). With pairing the GS of the projected
@@ -347,6 +328,7 @@ function GutzwillerProjectedState(
     partners_per_site::Integer=DEFAULT_PARTNERS_PER_SITE,
     tilt_update_sites::Integer=DEFAULT_TILT_UPDATE_SITES,
     peps_field::Bool=true,
+    peps_message::Bool=true,
 )
     gap_tolerance >= 0 || throw(ArgumentError("gap_tolerance must not be negative, got $gap_tolerance"))
     iseven(gaussian_state.N) || throw(DimensionMismatch(
@@ -364,23 +346,23 @@ function GutzwillerProjectedState(
     end
 
     η = copy(Parameters(gaussian_state))
-    hamiltonian_derivatives = _hamiltonian_derivatives(gaussian_state.H_BdG_func, η, N)
+    hamiltonian_derivatives = _hamiltonian_derivatives(gaussian_state.H_BdG_func, η, 2N)
     parent = build_parent(gaussian_state.H_BdG_func, η, N, gap_tolerance, hamiltonian_derivatives, Nup, fixed_sz)
     return _gutzwiller_state(
         gaussian_state.H_BdG_func, η, N, parent;
-        Nup, fixed_sz, gap_tolerance, hamiltonian_derivatives, tilt, partners_per_site, tilt_update_sites, peps_field,
+        Nup, fixed_sz, gap_tolerance, hamiltonian_derivatives, tilt, partners_per_site, tilt_update_sites, peps_field, peps_message,
     )
 end
 
 """
     GutzwillerProjectedState(occupied_orbitals::AbstractMatrix{<:Number}; Nup=nothing, tilt=true,
                              partners_per_site=$(DEFAULT_PARTNERS_PER_SITE),
-                             tilt_update_sites=$(DEFAULT_TILT_UPDATE_SITES), peps_field=true)
+                             tilt_update_sites=$(DEFAULT_TILT_UPDATE_SITES), peps_field=true, peps_message=true)
 
 Gutzwiller projection of the Slater determinant of the columns of `occupied_orbitals`, a `2N × N` matrix in the
 interleaved basis `(1↑, 1↓, 2↑, 2↓, ...)`. The orbitals are kept as they are, so the state has no parameters.
 A given `Nup` must be a number of up partons that the orbitals can hold: otherwise the state would be zero.
-The last four keywords choose the steps of the proposal, as for a state from a Gaussian state.
+The last five keywords choose the steps of the proposal, as for a state from a Gaussian state.
 """
 function GutzwillerProjectedState(
     occupied_orbitals::AbstractMatrix{<:Number};
@@ -389,6 +371,7 @@ function GutzwillerProjectedState(
     partners_per_site::Integer=DEFAULT_PARTNERS_PER_SITE,
     tilt_update_sites::Integer=DEFAULT_TILT_UPDATE_SITES,
     peps_field::Bool=true,
+    peps_message::Bool=true,
 )
     N = size(occupied_orbitals, 2)
     N > 0 && size(occupied_orbitals, 1) == 2N || throw(DimensionMismatch(
@@ -416,17 +399,17 @@ function GutzwillerProjectedState(
     return _gutzwiller_state(
         nothing, Float64[], N, parent;
         Nup, fixed_sz=false, gap_tolerance=0.0, hamiltonian_derivatives=Vector{Tuple{Int,Int,ComplexF64}}[],
-        tilt, partners_per_site, tilt_update_sites, peps_field,
+        tilt, partners_per_site, tilt_update_sites, peps_field, peps_message,
     )
 end
 
 """
     gutzwiller_project(gaussian_state::GaussianState; Nup=nothing, gap_tolerance=$(DEFAULT_GAP_TOLERANCE),
                        tilt=true, partners_per_site=$(DEFAULT_PARTNERS_PER_SITE),
-                       tilt_update_sites=$(DEFAULT_TILT_UPDATE_SITES), peps_field=true)
+                       tilt_update_sites=$(DEFAULT_TILT_UPDATE_SITES), peps_field=true, peps_message=true)
     gutzwiller_project(occupied_orbitals::AbstractMatrix{<:Number}; Nup=nothing, tilt=true,
                        partners_per_site=$(DEFAULT_PARTNERS_PER_SITE),
-                       tilt_update_sites=$(DEFAULT_TILT_UPDATE_SITES), peps_field=true)
+                       tilt_update_sites=$(DEFAULT_TILT_UPDATE_SITES), peps_field=true, peps_message=true)
 
 Returns the [`GutzwillerProjectedState`](@ref) of a Gaussian state or of occupied orbitals.
 """
@@ -447,21 +430,10 @@ builds new ones, or [`prepare_sampling!`](@ref) does. A state from bare orbitals
 If the new parameters give no valid GS, an error is thrown and the state is left exactly as it was.
 """
 function write!(state::GutzwillerProjectedState, η::AbstractVector{<:Number})
-    length(η) == length(state.η) || throw(DimensionMismatch(
-        "the state has $(length(state.η)) parameters, got $(length(η))",
-    ))
-    isempty(η) && return state
+    isempty(η) && isempty(state.η) && return state
     # Everything new is computed first. If a line throws (a closed gap, a wrong parity), the state is still the old one.
-    if eltype(state.η) <: Real # real parameters stay real, also if the optimizer hands in complex numbers
-        tolerance = REAL_PARAMETER_TOLERANCE * max(1.0, norm(η))
-        maximum(abs, imag.(η)) <= tolerance || throw(ArgumentError("real parameters received an imaginary part"))
-        new_η = Float64.(real.(η))
-    else
-        new_η = copy(η)
-    end
-    new_parent = build_parent(
-        state.H_BdG_func, new_η, state.N, state.gap_tolerance, state.hamiltonian_derivatives, state.Nup, state.fixed_sz,
-    )
+    new_η = parameters_like(state.η, η)
+    new_parent = build_parent(state, new_η)
     # nothing below can throw: the new values are assigned together
     state.η = new_η
     state.parent = new_parent
@@ -513,25 +485,6 @@ struct PairedParent <: AbstractGutzwillerParent
 end
 
 """
-    ParticleHoleDerivatives
-
-The derivatives `∂H_BdG/∂ηᵢ` of the parton Hamiltonian after the particle-hole map of a [`ParticleHoleParent`](@ref),
-as a list of their nonzero entries. Entries of `∂H_BdG/∂ηᵢ` that change Sz have no counterpart after the map. They are
-left out: they do not change an amplitude at a fixed number of up spins.
-
-# Fields
-- `dH_ptr::Vector{Int}`: The entries of the parameter `i` are those with the indices `dH_ptr[i]:dH_ptr[i+1]-1`.
-- `dH_rows::Vector{Int}`, `dH_cols::Vector{Int}`, `dH_vals::Vector{ComplexF64}`: Every entry adds its value to the entry `[row, column]` of the derivative of the mapped Hamiltonian.
-
-"""
-struct ParticleHoleDerivatives
-    dH_ptr::Vector{Int}
-    dH_rows::Vector{Int}
-    dH_cols::Vector{Int}
-    dH_vals::Vector{ComplexF64}
-end
-
-"""
     ParticleHoleParent{T}
 
 The GS of a [`GutzwillerProjectedState`](@ref) whose Hamiltonian conserves Sz, with or without pairing between up and
@@ -547,23 +500,21 @@ Without pairing the lowest `N` levels of the partons are filled, as for a [`Slat
 is then subtracted before the map.
 
 # Fields
-- `N::Int`: The number of sites.
 - `M::Int`: The number of particles after the map.
 - `occupied_orbitals::Matrix{T}`, `unoccupied_orbitals::Matrix{T}`: The orbitals of the mapped Hamiltonian as columns.
 - `occupied_energies::Vector{Float64}`, `unoccupied_energies::Vector{Float64}`: Their energies.
 - `unoccupied_adjoint::Matrix{T}`: The adjoint of `unoccupied_orbitals`, for the log-derivatives.
-- `derivatives::ParticleHoleDerivatives`: The derivatives of the mapped Hamiltonian.
+- `derivatives::HamiltonianDerivatives`: The derivatives of the mapped Hamiltonian, see `_particle_hole_derivatives`.
 
 """
 struct ParticleHoleParent{T} <: AbstractGutzwillerParent
-    N::Int
     M::Int
     occupied_orbitals::Matrix{T}
     unoccupied_orbitals::Matrix{T}
     occupied_energies::Vector{Float64}
     unoccupied_energies::Vector{Float64}
     unoccupied_adjoint::Matrix{T}
-    derivatives::ParticleHoleDerivatives
+    derivatives::HamiltonianDerivatives
 end
 
 # The number of up spins of the Sz sector of a Gaussian state with `target_Sz`, after the checks that its sector can
@@ -599,7 +550,7 @@ function build_parent(
     η::AbstractVector{<:Number},
     N::Int,
     gap_tolerance::Real,
-    hamiltonian_derivatives::Vector{Vector{Tuple{Int,Int,ComplexF64}}},
+    hamiltonian_derivatives::HamiltonianDerivatives,
     Nup::Union{Nothing,Integer},
     fixed_sz::Bool,
 )
@@ -618,17 +569,16 @@ function build_parent(
     return has_pairing ? _paired_parent(H_BdG, N, gap_tolerance) : _slater_parent(H_BdG[1:n_modes, 1:n_modes], N, gap_tolerance)
 end
 
+# the GS of the state with other parameters `η`; the state is not changed
+build_parent(state::GutzwillerProjectedState, η::AbstractVector{<:Number}) = build_parent(
+    state.H_BdG_func, η, state.N, state.gap_tolerance, state.hamiltonian_derivatives, state.Nup, state.fixed_sz,
+)
+
 # The GS as Slater determinant of the hopping matrix of the partons: its lowest N levels are filled.
 function _slater_parent(hopping_matrix::AbstractMatrix{<:Number}, N::Int, gap_tolerance::Real)
     spectrum = eigen(Hermitian(hopping_matrix))
     energies = spectrum.values
-    spectral_width = last(energies) - first(energies)
-    spectral_width > 0 || throw(ArgumentError("all levels of the parton Hamiltonian have the same energy"))
-    relative_fermi_gap = (energies[N+1] - energies[N]) / spectral_width
-    relative_fermi_gap > gap_tolerance || throw(ArgumentError(
-        "the relative gap $relative_fermi_gap between the filled and the empty levels of the partons does not " *
-        "exceed gap_tolerance=$gap_tolerance",
-    ))
+    _fermi_level(energies, N, last(energies) - first(energies), gap_tolerance, "partons")
     return SlaterParent(
         Matrix{ComplexF64}(spectrum.vectors[:, 1:N]),
         Matrix{ComplexF64}(spectrum.vectors[:, N+1:end]),
@@ -640,21 +590,18 @@ end
 # The GS as ground state of the BdG Hamiltonian of the partons: no quasiparticle is there.
 function _paired_parent(H_BdG::AbstractMatrix{<:Number}, N::Int, gap_tolerance::Real)
     n_modes = 2N
-    spectrum = eigen(Hermitian(H_BdG))
+    spectrum = _eigen_robust(Hermitian(H_BdG))
     energies = spectrum.values[n_modes+1:end] # the levels come in pairs ±E
     quasiparticles = Matrix{ComplexF64}(spectrum.vectors[:, n_modes+1:end])
-    relative_gap = first(energies) / last(energies)
-    relative_gap > gap_tolerance || throw(ArgumentError(
-        "the relative energy $relative_gap of the lowest quasiparticle of the partons does not exceed " *
-        "gap_tolerance=$gap_tolerance",
-    ))
+    _check_quasiparticle_gap(energies, gap_tolerance)
+    annihilators = conj(quasiparticles)
+    amplitude_cache = build_amplitude_cache(annihilators, _covariance_matrix(annihilators))
     # Only configurations with N partons survive the projection, so the GS needs their parity.
-    parity = getParity(_covariance_matrix(conj(quasiparticles)))
+    parity = mod(sum(amplitude_cache.reference), 2)
     parity == mod(N, 2) || throw(ArgumentError(
         "the ground state of the parton Hamiltonian has the parity $parity, but $N partons have the parity $(mod(N, 2)): " *
         "its Gutzwiller projection is zero",
     ))
-    amplitude_cache = build_amplitude_cache(Hermitian(H_BdG), parity, zeros(Int, n_modes))
     return PairedParent(quasiparticles, Float64.(energies), amplitude_cache)
 end
 
@@ -665,33 +612,38 @@ _largest_entry(A) = isempty(A) ? 0.0 : maximum(abs, A)
 # changes Sz and with whether there is pairing: a pairing below `gap_tolerance`, in units of the largest entry of the
 # BdG matrix, counts as none. The mapped matrix is real only if no entry of `H` has an imaginary part at all.
 function _particle_hole_hamiltonian(H::AbstractMatrix, N::Int, gap_tolerance::Real)
-    n_modes = 2N
-    hopping = H[1:n_modes, 1:n_modes]
-    pairing = H[1:n_modes, n_modes+1:2n_modes]
-    up = 1:2:n_modes
-    down = 2:2:n_modes
-    sz_defect = max(_largest_entry(hopping[up, down]), _largest_entry(hopping[down, up]), _largest_entry(pairing[up, up]), _largest_entry(pairing[down, down]))
+    eltype(H) <: Complex && _largest_entry(imag(H)) == 0 && (H = real(H))
+    up, down = 1:2:2N, 2:2:2N
+    hopping, pairing = H[1:2N, 1:2N], H[1:2N, 2N+1:4N]
+    sz_defect = maximum(_largest_entry, (hopping[up, down], hopping[down, up], pairing[up, up], pairing[down, down]))
     has_pairing = _largest_entry(pairing) > gap_tolerance * max(_largest_entry(H), 1.0)
-    element_type = eltype(H) <: Real ? Float64 : (_largest_entry(imag(H)) == 0 ? Float64 : ComplexF64)
-    mapped_hamiltonian = zeros(element_type, n_modes, n_modes)
-    for k in 1:N, l in 1:N
-        mapped_hamiltonian[2k-1, 2l-1] = element_type <: Real ? real(hopping[2k-1, 2l-1]) : hopping[2k-1, 2l-1]
-        mapped_hamiltonian[2k, 2l] = -(element_type <: Real ? real(hopping[2l, 2k]) : hopping[2l, 2k])   # -transpose(T↓↓)
-        Δ = pairing[2k-1, 2l]   # the pair amplitude between the up parton of k and the down parton of l
-        mapped_hamiltonian[2k-1, 2l] = element_type <: Real ? real(Δ) : Δ
-        mapped_hamiltonian[2l, 2k-1] = element_type <: Real ? real(Δ) : conj(Δ)
-    end
+    mapped_hamiltonian = zeros(eltype(H) <: Real ? Float64 : ComplexF64, 2N, 2N) # also for a matrix of integers
+    mapped_hamiltonian[up, up] = hopping[up, up]
+    mapped_hamiltonian[down, down] = -transpose(hopping[down, down])
+    mapped_hamiltonian[up, down] = pairing[up, down] # the pairs of an up parton (row) and a down parton (column)
+    mapped_hamiltonian[down, up] = pairing[up, down]'
     return mapped_hamiltonian, sz_defect, has_pairing
 end
 
-# The Fermi level in the gap above the lowest `filled` of the `levels` (sorted), for the partons called `name`.
-function _sector_fermi_level(levels::Vector{Float64}, filled::Int, spectral_width::Real, gap_tolerance::Real, name::String)
+# The Fermi level in the middle of the gap above the lowest `filled` of the sorted `levels`. The gap must exceed
+# `gap_tolerance` in units of `spectral_width`. `name` says in the message whose levels they are.
+function _fermi_level(levels::AbstractVector{<:Real}, filled::Int, spectral_width::Real, gap_tolerance::Real, name::String)
+    spectral_width > 0 || throw(ArgumentError("all levels of the parton Hamiltonian have the same energy"))
     relative_gap = (levels[filled+1] - levels[filled]) / spectral_width
     relative_gap > gap_tolerance || throw(ArgumentError(
-        "the relative gap $relative_gap between the filled and the empty levels of the $name partons does not " *
+        "the relative gap $relative_gap between the filled and the empty levels of the $name does not " *
         "exceed gap_tolerance=$gap_tolerance",
     ))
     return (levels[filled] + levels[filled+1]) / 2
+end
+
+# The energy of the lowest quasiparticle must exceed `gap_tolerance` in units of the largest one.
+function _check_quasiparticle_gap(energies::AbstractVector{<:Real}, gap_tolerance::Real)
+    relative_gap = minimum(abs, energies) / maximum(abs, energies)
+    relative_gap > gap_tolerance || throw(ArgumentError(
+        "the relative energy $relative_gap of the lowest quasiparticle of the partons does not exceed " *
+        "gap_tolerance=$gap_tolerance",
+    ))
 end
 
 # The GS in the particle-hole picture, for a parton Hamiltonian that conserves Sz. `H_BdG` is its BdG matrix.
@@ -703,35 +655,23 @@ function _particle_hole_parent(
     has_pairing::Bool,
     N::Int,
     gap_tolerance::Real,
-    hamiltonian_derivatives::Vector{Vector{Tuple{Int,Int,ComplexF64}}},
+    hamiltonian_derivatives::HamiltonianDerivatives,
     Nup::Union{Nothing,Integer},
     fixed_sz::Bool,
 )
-    μ_up = 0.0
-    μ_down = 0.0
-    if !has_pairing && fixed_sz   # the up partons fill their lowest Nup levels, the down partons their lowest N - Nup
-        up_levels = eigvals(Hermitian(Matrix(H_BdG[1:2:2N, 1:2:2N])))
-        down_levels = eigvals(Hermitian(Matrix(H_BdG[2:2:2N, 2:2:2N])))
-        spectral_width = max(last(up_levels), last(down_levels)) - min(first(up_levels), first(down_levels))
-        spectral_width > 0 || throw(ArgumentError("all levels of the parton Hamiltonian have the same energy"))
-        μ_up = _sector_fermi_level(up_levels, Nup, spectral_width, gap_tolerance, "up")
-        μ_down = _sector_fermi_level(down_levels, N - Nup, spectral_width, gap_tolerance, "down")
-    elseif !has_pairing   # as a SlaterParent: the lowest N levels of the hopping matrix are filled, so μ lies in their gap
-        levels = eigvals(Hermitian(Matrix(H_BdG[1:2N, 1:2N])))
-        spectral_width = last(levels) - first(levels)
-        spectral_width > 0 || throw(ArgumentError("all levels of the parton Hamiltonian have the same energy"))
-        relative_fermi_gap = (levels[N+1] - levels[N]) / spectral_width
-        relative_fermi_gap > gap_tolerance || throw(ArgumentError(
-            "the relative gap $relative_fermi_gap between the filled and the empty levels of the partons does not " *
-            "exceed gap_tolerance=$gap_tolerance",
-        ))
-        μ = (levels[N] + levels[N+1]) / 2
-        # A Hamiltonian with particle-hole symmetry has its Fermi level at zero. Rounding must not shift it.
-        abs(μ) <= _ZERO_FERMI_LEVEL * spectral_width && (μ = 0.0)
-        μ_up = μ
-        μ_down = μ
-    end
     if !has_pairing
+        if fixed_sz # the up partons fill their lowest Nup levels, the down partons their lowest N - Nup
+            up_levels, down_levels = (eigvals(Hermitian(H_BdG[flavour:2:2N, flavour:2:2N])) for flavour in 1:2)
+            spectral_width = max(last(up_levels), last(down_levels)) - min(first(up_levels), first(down_levels))
+            μ_up = _fermi_level(up_levels, Nup, spectral_width, gap_tolerance, "up partons")
+            μ_down = _fermi_level(down_levels, N - Nup, spectral_width, gap_tolerance, "down partons")
+        else        # as a SlaterParent: the lowest N levels of all partons are filled
+            levels = eigvals(Hermitian(H_BdG[1:2N, 1:2N]))
+            spectral_width = last(levels) - first(levels)
+            μ_up = _fermi_level(levels, N, spectral_width, gap_tolerance, "partons")
+            abs(μ_up) <= _ZERO_FERMI_LEVEL * spectral_width && (μ_up = 0.0)
+            μ_down = μ_up
+        end
         for site in 1:N
             mapped_hamiltonian[2site-1, 2site-1] -= μ_up
             mapped_hamiltonian[2site, 2site] += μ_down
@@ -744,17 +684,9 @@ function _particle_hole_parent(
     # after the particle-hole map a state with Nup up spins has 2 Nup particles
     M = fixed_sz ? 2Nup : count(<(0), energies)
     if has_pairing && fixed_sz   # the lowest state of the sector: the lowest M levels, whatever their sign
-        relative_gap = (energies[M+1] - energies[M]) / (last(energies) - first(energies))
-        relative_gap > gap_tolerance || throw(ArgumentError(
-            "the relative gap $relative_gap between the filled and the empty levels of the partons with $Nup up spins " *
-            "does not exceed gap_tolerance=$gap_tolerance",
-        ))
+        _fermi_level(energies, M, last(energies) - first(energies), gap_tolerance, "partons with $Nup up spins")
     elseif has_pairing
-        relative_gap = minimum(abs, energies) / maximum(abs, energies)
-        relative_gap > gap_tolerance || throw(ArgumentError(
-            "the relative energy $relative_gap of the lowest quasiparticle of the partons does not exceed " *
-            "gap_tolerance=$gap_tolerance",
-        ))
+        _check_quasiparticle_gap(energies, gap_tolerance)
     end
     iseven(M) || throw(ArgumentError(
         "the ground state of the parton Hamiltonian has $M particles after the particle-hole map, an odd number: " *
@@ -764,69 +696,59 @@ function _particle_hole_parent(
         "the ground state of the parton Hamiltonian has $(M ÷ 2) up spins after the projection, but Nup=$Nup: " *
         "the projected state is zero in this sector",
     ))
-    return ParticleHoleParent(N, M, orbitals[:, 1:M], orbitals[:, M+1:end], energies[1:M], energies[M+1:end],
-        Matrix(adjoint(orbitals[:, M+1:end])), ParticleHoleDerivatives(hamiltonian_derivatives, N))
+    return ParticleHoleParent(M, orbitals[:, 1:M], orbitals[:, M+1:end], energies[1:M], energies[M+1:end],
+        Matrix(adjoint(orbitals[:, M+1:end])), _particle_hole_derivatives(hamiltonian_derivatives, N))
 end
 
-# For every parameter ηᵢ the nonzero entries (row, column, value) of the derivative ∂H_BdG/∂ηᵢ of the parton
-# Hamiltonian. The Hamiltonian is affine in η (see `build_H_BdG_derivatives`), so the derivatives do not depend on η:
-# they are built once for a state, one parameter at a time, and only their few nonzero entries are kept.
-function _hamiltonian_derivatives(H_BdG_func::Function, η::AbstractVector{<:Number}, N::Int)
-    n_modes = 2N
-    return map(eachindex(η)) do i
-        # the Hamiltonian as function of the parameter ηᵢ alone, with all other parameters at zero
-        function H_BdG_of_ηᵢ(ηᵢ, _)
-            parameters = zeros(eltype(η), length(η))
-            parameters[i] = only(ηᵢ)
-            return H_BdG_func(parameters, n_modes)
-        end
-        dH = only(build_H_BdG_derivatives(H_BdG_of_ηᵢ, zeros(eltype(η), 1), n_modes))
-        return [(index[1], index[2], ComplexF64(dH[index])) for index in findall(!iszero, dH)]
+# The distance between the filled and the empty levels of the partons. In the last case all levels below zero are filled,
+# so a level that passes zero counts as well.
+_level_gap(parent::PairedParent, _) = 2 * first(parent.energies)
+_level_gap(parent::SlaterParent, _) = first(parent.unoccupied_energies) - last(parent.occupied_energies)
+_level_gap(parent::ParticleHoleParent, fixed_sz::Bool) = fixed_sz ?
+    first(parent.unoccupied_energies) - last(parent.occupied_energies) :
+    2 * min(first(parent.unoccupied_energies), -last(parent.occupied_energies))
+
+# If a filled and an empty level of the partons cross, the state jumps to an orthogonal one, however small the step is.
+# A level moves by at most the largest absolute eigenvalue of the change δH of the parton Hamiltonian (Weyl), so no
+# levels cross as long as 2 |δH| is smaller than the gap. The gap can still shrink step by step, so the new parameters
+# must also be ones that `write!` accepts: it throws an ArgumentError if the gap is closed. The state itself is not
+# changed. Not covered: a step that switches the pairing on from exactly zero, which changes the rule for the filled levels.
+# Parameters that `write!` refuses for another reason, such as an imaginary part next to real parameters, throw here as
+# well: no smaller step would help, and the parameters would stand still without a message.
+function step_is_allowed(state::GutzwillerProjectedState, δη)
+    isempty(state.η) && return true
+    new_η = parameters_like(state.η, state.η .+ δη)
+    δH = Matrix(state.H_BdG_func(new_η, 2 * state.N)) - Matrix(state.H_BdG_func(state.η, 2 * state.N))
+    2 * maximum(abs, eigvals(Hermitian(δH))) <= _level_gap(state.parent, state.fixed_sz) || return false
+    try
+        build_parent(state, new_η)
+        return true
+    catch err
+        err isa ArgumentError || rethrow()
+        return false
     end
 end
 
-# The entries (row, column, value) of ∂H_BdG/∂ηᵢ as entries of the derivative of the mapped Hamiltonian. T and D are
-# the hopping and the pairing block of the BdG matrix, as in `_particle_hole_hamiltonian`.
-function ParticleHoleDerivatives(hamiltonian_derivatives::Vector{Vector{Tuple{Int,Int,ComplexF64}}}, N::Int)
+# The entries (row, column, value) of ∂H_BdG/∂ηᵢ as entries of the derivative of the mapped Hamiltonian, see
+# `_particle_hole_hamiltonian`. Entries that change Sz have no counterpart after the map. They are left out: they do not
+# change an amplitude at a fixed number of up spins. The block -Tᵀ and the pairs (down, up) of D repeat other entries.
+function _particle_hole_derivatives(hamiltonian_derivatives::HamiltonianDerivatives, N::Int)
     n_modes = 2N
-    dH_ptr = [1]
-    dH_rows = Int[]
-    dH_cols = Int[]
-    dH_vals = ComplexF64[]
-    for entries in hamiltonian_derivatives
+    return map(hamiltonian_derivatives) do entries
+        mapped = empty(entries)
         for (row, column, value) in entries
-            if row <= n_modes && column <= n_modes                       # hopping block T
-                if isodd(row) && isodd(column)
-                    push!(dH_rows, row)
-                    push!(dH_cols, column)
-                    push!(dH_vals, value)
-                # -transpose(dT↓↓)
-                elseif iseven(row) && iseven(column)
-                    push!(dH_rows, column)
-                    push!(dH_cols, row)
-                    push!(dH_vals, -value)
-                end                                    # hopping between an up and a down parton changes Sz: left out
-            elseif row <= n_modes && column > n_modes                    # pairing block D, entry D[row, column - n_modes]
-                pairing_column = column - n_modes
-                # between an up and a down parton
-                if isodd(row) && iseven(pairing_column)
-                    push!(dH_rows, row)
-                    push!(dH_cols, pairing_column)
-                    push!(dH_vals, value)
-                end                                    # between a down and an up parton: the antisymmetric partner, counted once.
-                                                       # Pairing of equal spins changes Sz: left out
-            elseif row > n_modes && column <= n_modes                    # block D†: (D†)[row - n_modes, column] = conj(D[column, row - n_modes])
-                pairing_row = row - n_modes
-                if iseven(pairing_row) && isodd(column)
-                    push!(dH_rows, pairing_row)
-                    push!(dH_cols, column)
-                    push!(dH_vals, value)
-                end
-            end                                        # block -Tᵀ: contains nothing new
+            up_row, up_column = isodd(row), isodd(column) # n_modes is even, so this holds in all four blocks
+            if row <= n_modes && column <= n_modes        # hopping block T
+                up_row && up_column && push!(mapped, (row, column, value))
+                up_row || up_column || push!(mapped, (column, row, -value)) # -transpose(T↓↓)
+            elseif row <= n_modes                         # pairing block D
+                up_row && !up_column && push!(mapped, (row, column - n_modes, value))
+            elseif column <= n_modes                      # block D†
+                !up_row && up_column && push!(mapped, (row - n_modes, column, value))
+            end
         end
-        push!(dH_ptr, length(dH_rows) + 1)
+        return mapped
     end
-    return ParticleHoleDerivatives(dH_ptr, dH_rows, dH_cols, dH_vals)
 end
 
 ###########################################################################################################
@@ -845,6 +767,10 @@ function _parton_modes(state::GutzwillerProjectedState, configuration::AbstractA
     return [2site - 1 + spin for (site, spin) in enumerate(vec(configuration))]
 end
 
+# does the configuration have the number of up spins that the state fixes?
+_has_up_spins(state::GutzwillerProjectedState, configuration) =
+    isnothing(state.Nup) || count(iszero, configuration) == state.Nup
+
 """
     get_amplitude(state::GutzwillerProjectedState, configuration::AbstractVector{<:Integer})
 
@@ -859,7 +785,7 @@ that is common to all configurations.
 """
 function get_amplitude(state::GutzwillerProjectedState, configuration::AbstractVector{<:Integer})
     modes = _parton_modes(state, configuration)
-    isnothing(state.Nup) || count(iszero, configuration) == state.Nup || return zero(ComplexF64)
+    _has_up_spins(state, configuration) || return zero(ComplexF64)
     state.parent isa ParticleHoleParent && return ComplexF64(_amplitude(state.parent, configuration))
     return _amplitude(state.parent, modes)
 end
@@ -874,12 +800,12 @@ function _amplitude(cache::GaussianAmplitudeCache, modes::Vector{Int})
     return ComplexF64(get_amplitude(cache, occupations))
 end
 
-# the rows of a spin configuration in the occupied orbitals: both modes of every up site (spin 0), in rising order
-_particle_hole_rows(configuration) =
-    [row for (site, spin) in enumerate(configuration) if spin == 0 for row in (2site - 1, 2site)]
+# the rows of the sites with the spin `spin` in the occupied orbitals: both modes of every such site, in rising order
+_particle_hole_rows(configuration, spin) =
+    [row for (site, other) in enumerate(configuration) if other == spin for row in (2site - 1, 2site)]
 
 function _amplitude(parent::ParticleHoleParent, configuration::AbstractVector{<:Integer})
-    up_rows = _particle_hole_rows(configuration)
+    up_rows = _particle_hole_rows(configuration, 0)
     return length(up_rows) == parent.M ? det(parent.occupied_orbitals[up_rows, :]) : zero(eltype(parent.occupied_orbitals))
 end
 
@@ -908,54 +834,34 @@ factorization of the `M × M` matrix `A` of the rows of the up sites, and `ratio
 
 # Fields
 - `configuration::Vector{Int}`: The spin configuration of the sample.
-- `up_position::Vector{Int}`: For every site the position `p` of its two rows among those of the up sites (columns `2p-1`, `2p` of `ratios`), `0` for a down site.
-- `down_position::Vector{Int}`: For every site the position `q` of its two rows among those of the down sites (rows `2q-1`, `2q` of `ratios`), `0` for an up site.
-- `up_rows::Vector{Int}`: The rows of the up sites in the occupied orbitals.
-- `factorization::LU{T,Matrix{T},Vector{Int}}`: The LU factorization of `A`.
+- `position::Vector{Int}`: For every site the position `p` of its two rows among those of the sites with the same spin (columns `2p-1`, `2p` of `ratios` for an up site, rows `2p-1`, `2p` for a down site).
 - `ratios::Matrix{T}`: The matrix `Φ[down rows, :] A⁻¹` (`(2N - M) × M`).
 - `amplitude::T`: The amplitude of the sample, `det(A)`.
 
 """
-mutable struct ParticleHoleAmplitudeCache{T}
+struct ParticleHoleAmplitudeCache{T}
     configuration::Vector{Int}
-    up_position::Vector{Int}    # site -> position of its two rows among those of the up sites, 0 for a down site
-    down_position::Vector{Int}  # site -> position of its two rows among those of the down sites, 0 for an up site
-    up_rows::Vector{Int}        # rows of the up sites
-    factorization::LU{T,Matrix{T},Vector{Int}}
-    ratios::Matrix{T}           # (2N - M) × M
+    position::Vector{Int}
+    ratios::Matrix{T}
     amplitude::T
 end
 
-function ParticleHoleAmplitudeCache(parent::ParticleHoleParent{T}, configuration::AbstractVector{<:Integer}) where {T}
-    N = parent.N
-    up_position = zeros(Int, N)
-    down_position = zeros(Int, N)
-    n_up = 0
-    n_down = 0
-    for site in 1:N
-        if configuration[site] == 0
-            n_up += 1
-            up_position[site] = n_up
-        else
-            n_down += 1
-            down_position[site] = n_down
-        end
+function ParticleHoleAmplitudeCache(parent::ParticleHoleParent, configuration::AbstractVector{<:Integer})
+    position = zeros(Int, length(configuration))
+    n_sites = [0, 0] # number of up and of down sites so far
+    for (site, spin) in enumerate(configuration)
+        position[site] = n_sites[spin+1] += 1
     end
-    up_rows, factorization = _up_rows_factorization(parent, configuration)
-    down_rows = [row for (site, spin) in enumerate(configuration) if spin != 0 for row in (2site - 1, 2site)]
-    ratios = parent.occupied_orbitals[down_rows, :]
-    rdiv!(ratios, factorization)      # ratios = Φ[down rows, :] / A
-    amplitude = det(factorization)
-    return ParticleHoleAmplitudeCache{T}(
-        collect(Int, configuration), up_position, down_position, up_rows, factorization, ratios, amplitude,
-    )
+    _, factorization = _up_rows_factorization(parent, configuration)
+    ratios = rdiv!(parent.occupied_orbitals[_particle_hole_rows(configuration, 1), :], factorization)
+    return ParticleHoleAmplitudeCache(collect(Int, configuration), position, ratios, det(factorization))
 end
 
 # The rows of the up sites of a spin configuration in the occupied orbitals, and the LU factorization of the matrix
 # `A` of these rows. The amplitude is its determinant. The amplitude cache and the log-derivatives both start from it;
 # the log-derivatives need nothing else of the cache.
 function _up_rows_factorization(parent::ParticleHoleParent, configuration::AbstractVector{<:Integer})
-    up_rows = _particle_hole_rows(configuration)
+    up_rows = _particle_hole_rows(configuration, 0)
     length(up_rows) == parent.M || throw(ArgumentError(
         "the configuration has $(length(up_rows) ÷ 2) up spins, the state $(parent.M ÷ 2)",
     ))
@@ -977,12 +883,12 @@ function _amplitude_ratio(amplitudes::ParticleHoleAmplitudeCache{T}, other_confi
     n_exchanges == 0 && return one(T)
     ratios = amplitudes.ratios
     if n_exchanges == 1
-        row = 2amplitudes.down_position[now_up[1]]
-        column = 2amplitudes.up_position[now_down[1]]
+        row = 2amplitudes.position[now_up[1]]
+        column = 2amplitudes.position[now_down[1]]
         return ratios[row-1, column-1] * ratios[row, column] - ratios[row-1, column] * ratios[row, column-1]
     end
-    rows = [row for site in now_up for row in (2amplitudes.down_position[site] - 1, 2amplitudes.down_position[site])]
-    columns = [column for site in now_down for column in (2amplitudes.up_position[site] - 1, 2amplitudes.up_position[site])]
+    rows = [2amplitudes.position[site] - 1 + i for site in now_up for i in 0:1]
+    columns = [2amplitudes.position[site] - 1 + i for site in now_down for i in 0:1]
     return det(ratios[rows, columns])
 end
 
@@ -1004,14 +910,14 @@ from the fixed reference of the GS (about `N` of them). `get_amplitude(amplitude
 
 """
 struct PairedParentAmplitudes
-    state::GutzwillerProjectedState   # only read: the number of sites and of up spins
-    cache::GaussianAmplitudeCache     # the amplitudes of the GS relative to the sample
+    state::GutzwillerProjectedState
+    cache::GaussianAmplitudeCache
 end
 
 function get_amplitude(amplitudes::PairedParentAmplitudes, configuration::AbstractVector{<:Integer})
     state = amplitudes.state
     modes = _parton_modes(state, configuration)
-    isnothing(state.Nup) || count(iszero, configuration) == state.Nup || return zero(ComplexF64)
+    _has_up_spins(state, configuration) || return zero(ComplexF64)
     return _amplitude(amplitudes.cache, modes)
 end
 
@@ -1042,167 +948,47 @@ end
 # Log-derivatives
 
 """
-    gutzwiller_log_gradient(state::GutzwillerProjectedState, configuration::AbstractArray{<:Integer})
+    log_gradient(state::GutzwillerProjectedState, configuration::AbstractArray{<:Integer})
 
 Returns the log-derivatives `∂ log(amplitude) / ∂ηᵢ` of the amplitude of the spin configuration `configuration` with
-respect to the parameters of the state.
+respect to the parameters of the state. For complex parameters these are the derivatives with respect to the real parts
+of all `ηᵢ`, then those with respect to their imaginary parts.
 
 A change `dH_BdG` of the parton Hamiltonian changes the log of the amplitude by `tr(Y dH_BdG)` in first order, with
-a matrix `Y` that depends on the GS and on the configuration (see `_gradient_weights`). The trace is taken over the
+a matrix `Y` that depends on the GS and on the configuration (see `_gradient_weights`, and with pairing
+[`quasiparticle_log_gradient`](@ref)). The trace is taken over the
 nonzero entries of `∂H_BdG/∂ηᵢ`. The common phase and the norm of the GS are arbitrary and fixed such that the change
 of the GS has no overlap with the GS; differences of log-amplitudes do not depend on this.
 """
-function gutzwiller_log_gradient(state::GutzwillerProjectedState, configuration::AbstractArray{<:Integer})
+function log_gradient(state::GutzwillerProjectedState, configuration::AbstractArray{<:Integer})
     isempty(state.η) && return ComplexF64[]
     modes = _parton_modes(state, configuration)
-    isnothing(state.Nup) || count(iszero, configuration) == state.Nup || throw(ArgumentError(
+    _has_up_spins(state, configuration) || throw(ArgumentError(
         "the configuration has $(count(iszero, configuration)) up spins, the state $(state.Nup)",
     ))
-    if state.parent isa ParticleHoleParent
-        # the factorization alone: the matrix of the amplitude cache for the configurations close by is not needed here
-        return _log_gradient(state.parent, _up_rows_factorization(state.parent, vec(configuration))...)
-    end
-    state.parent isa PairedParent && return _log_gradient(state.parent, modes, state.hamiltonian_derivatives)
-    Y = _gradient_weights(state.parent, modes)
-    n_rows = size(Y, 1) # without pairing Y has only the hopping block, the other entries of the derivatives do not count
-    return ComplexF64[
-        sum(Y[column, row] * value for (row, column, value) in dH if max(row, column) <= n_rows; init=zero(ComplexF64))
-        for dH in state.hamiltonian_derivatives
-    ]
+    return _log_gradient(state.parent, vec(configuration), modes, state.hamiltonian_derivatives)
 end
 
-# Without pairing only the hopping block `dT` of `dH_BdG` counts. It mixes the empty orbitals `U` into the filled
-# orbitals `V` in first order, `dV = U ((U† dT V) ./ (ε_filled' .- ε_empty))`, and
-# d log(det(V[modes, :])) = tr(Y dT) with the Y below.
-function _gradient_weights(parent::SlaterParent, modes::Vector{Int})
-    occupied, unoccupied = parent.occupied_orbitals, parent.unoccupied_orbitals
-    response_denominators = reshape(parent.occupied_energies, 1, :) .- reshape(parent.unoccupied_energies, :, 1)
-    selected_response = inv(occupied[modes, :]) * unoccupied[modes, :]
-    response_weights = Matrix(transpose(selected_response)) ./ response_denominators
-    return occupied * transpose(response_weights) * adjoint(unoccupied)
+# One method per kind of GS, so that everything below is compiled for it.
+_log_gradient(parent::ParticleHoleParent, configuration, modes, _) =
+    _contract_derivatives(_gradient_weights(parent, _up_rows_factorization(parent, configuration)...)..., parent.derivatives)
+_log_gradient(parent::SlaterParent, configuration, modes, hamiltonian_derivatives) =
+    _contract_derivatives(_gradient_weights(parent, modes, lu!(parent.occupied_orbitals[modes, :]))..., hamiltonian_derivatives)
+_log_gradient(parent::PairedParent, configuration, modes, hamiltonian_derivatives) =
+    quasiparticle_log_gradient(parent.quasiparticles, parent.energies, modes, hamiltonian_derivatives)
+
+# The factors of Y for a Slater determinant: the partons without pairing, or the GS in the particle-hole picture. `rows`
+# are the rows of the occupied orbitals V that the amplitude is the determinant of, and `factorization` is that of
+# V[rows, :]. A change dh of the Hamiltonian mixes the empty orbitals U into V in first order,
+# dV = U ((U† dh V) ./ (ε_filled' .- ε_empty)), so d log(det(V[rows, :])) = tr(Y dh) with Y = V S U† and
+# S[f, e] = (V[rows, :]⁻¹ U[rows, :])[f, e] / (ε_f - ε_e).
+function _gradient_weights(parent::Union{SlaterParent,ParticleHoleParent}, rows::Vector{Int}, factorization::LU)
+    S = ldiv!(factorization, parent.unoccupied_orbitals[rows, :])
+    S ./= parent.occupied_energies .- transpose(parent.unoccupied_energies)
+    return transpose(S) * transpose(parent.occupied_orbitals), _unoccupied_adjoint(parent)
 end
-
-#=
-    With pairing. Let a†_k be the operator that creates the quasiparticle k with the energy E_k, from the eigenvector
-    w_k = (u_k, v_k) of H_BdG, and |ψ⟩ the GS. The change dH = 1/2 Ψ† dH_BdG Ψ of the Hamiltonian creates two
-    quasiparticles on the GS, with the weights C[k, l] = w_k† dH_BdG (conj(v_l), conj(u_l)). Such a state lies
-    E_k + E_l above the GS, so in first order
-
-        |dψ⟩ = -Σ_{k<l} C[k, l] / (E_k + E_l) a†_k a†_l |ψ⟩,
-
-    and d log(amplitude) = ⟨S|dψ⟩ / ⟨S|ψ⟩ for the configuration S of the partons. This needs
-
-        c[k, l] = ⟨S| a†_k a†_l |ψ⟩ / ⟨S|ψ⟩.
-
-    It follows from three facts about t[i, j] = ⟨S| Ψ_i Ψ_j |ψ⟩ / ⟨S|ψ⟩:
-    1. t vanishes on the right for the operators that give zero on |ψ⟩: the columns of R = conj(W), W = (w_1, ...).
-    2. t vanishes on the left for the operators that give zero on ⟨S|: f_m for a mode with a parton (the entry m of
-       Ψ) and f†_m for a mode without one (the entry 2N + m). These entries are `selected`, the others `others`.
-    3. t[i, j] + t[j, i] is the anticommutator of Ψ_i and Ψ_j: 1 for a pair f_m, f†_m and 0 otherwise.
-    With X = (v; u) for the operators a†_l this gives c = W[selected, :]ᵀ (X[selected, :] - R[selected, :] R[others, :]⁻¹ X[others, :]).
-    Collecting the terms, d log(amplitude) = tr(Y dH_BdG) with Y = conj(X) weights W† / -2 and the weights below.
-
-    Y is 4N × 4N, and the derivatives meet only a few of its entries. So it is not formed: the function returns the
-    two factors `left` and `right` (2N rows each) with Y[i, j] = Σ_k left[k, i] right[k, j] / -2.
-=#
-function _gradient_weights(parent::PairedParent, modes::Vector{Int})
-    W, energies = parent.quasiparticles, parent.energies
-    n_modes = length(energies)
-    swap_halves(A) = vcat(view(A, n_modes+1:2n_modes, :), view(A, 1:n_modes, :)) # (u; v) -> (v; u)
-    has_parton = falses(n_modes)
-    has_parton[modes] .= true
-    selected = vcat(findall(has_parton), n_modes .+ findall(.!has_parton))
-    others = vcat(findall(.!has_parton), n_modes .+ findall(has_parton))
-
-    R, X = conj(W), swap_halves(W)
-    c = transpose(W[selected, :]) * (X[selected, :] .- R[selected, :] * (R[others, :] \ X[others, :]))
-    weights = transpose(c) ./ (energies .+ energies')
-    return permutedims(swap_halves(conj(W))), weights * adjoint(W)
-end
-
-# The log-derivatives with pairing: tr(Y ∂H_BdG/∂ηᵢ) over the nonzero entries (row, column, value) of every derivative.
-# Each needed entry Y[column, row] is one product of a column of `left` with a column of `right` (see
-# _gradient_weights). Measured against the full Y at 12x12: 107 ms in place of 194 ms per sample.
-function _log_gradient(parent::PairedParent, modes::Vector{Int}, hamiltonian_derivatives::Vector{Vector{Tuple{Int,Int,ComplexF64}}})
-    left, right = _gradient_weights(parent, modes)
-    n_rows = size(left, 2)
-    gradient = zeros(ComplexF64, length(hamiltonian_derivatives))
-    @inbounds for (i, dH) in enumerate(hamiltonian_derivatives)
-        total = zero(ComplexF64)
-        for (row, column, value) in dH
-            max(row, column) <= n_rows || continue
-            entry = zero(ComplexF64)
-            @simd for k in axes(left, 1)
-                entry += left[k, column] * right[k, row]
-            end
-            total += entry * value
-        end
-        gradient[i] = total / -2
-    end
-    return gradient
-end
-
-# The log-derivatives ∂ log(amplitude) / ∂ηᵢ of a sample, from the rows `up_rows` of its up sites and their
-# factorization (see _up_rows_factorization). A change dh of the mapped Hamiltonian mixes the empty orbitals Ψ into the
-# occupied orbitals Φ in first order, and d log(amplitude) = tr(Y dh) with Y = Φ S' Ψ†,
-# S'[f, e] = (A⁻¹ Ψ[up rows, :])[f, e] / (ε_f - ε_e). `response` holds S'. Only the entries of Y that meet a nonzero
-# entry of a derivative are formed.
-function _log_gradient(parent::ParticleHoleParent{T}, up_rows::Vector{Int}, factorization::LU{T}) where {T}
-    response = parent.unoccupied_orbitals[up_rows, :]
-    ldiv!(factorization, response)   # A⁻¹ Ψ[up rows, :]
-    @inbounds for e in axes(response, 2), f in axes(response, 1)
-        response[f, e] /= (parent.occupied_energies[f] - parent.unoccupied_energies[e])
-    end
-    Pt = transpose(response) * transpose(parent.occupied_orbitals)            # transpose(Φ S')
-    return _contract_derivatives(Pt, parent.unoccupied_adjoint, parent.derivatives)
-end
-function _contract_derivatives(Pt::Matrix{T}, unoccupied_adjoint::Matrix{T}, derivatives::ParticleHoleDerivatives) where {T}
-    gradient = zeros(ComplexF64, length(derivatives.dH_ptr) - 1)
-    n_empty = size(Pt, 1)
-    @inbounds for i in eachindex(gradient)
-        total = zero(ComplexF64)
-        for index in derivatives.dH_ptr[i]:derivatives.dH_ptr[i+1]-1
-            row = derivatives.dH_rows[index]
-            column = derivatives.dH_cols[index]
-            weight = zero(T)
-            @simd for e in 1:n_empty
-                weight += Pt[e, column] * unoccupied_adjoint[e, row]
-            end
-            total += weight * derivatives.dH_vals[index]
-        end
-        gradient[i] = total
-    end
-    return gradient
-end
-
-"""
-    get_Ok(state::GutzwillerProjectedState, S::Matrix{Int64}, Ok)
-
-Writes the log-derivatives of the amplitude of the sample `S` with respect to the parameters of the state into the
-last entries of `Ok` (see [`gutzwiller_log_gradient`](@ref)) and returns `Ok`.
-
-A real `Ok` (a real PEPS) takes the real parts. This needs log-derivatives that are real up to rounding
-(`REAL_GRADIENT_TOLERANCE`); otherwise an error says that a complex PEPS is needed. A GS with a real Hamiltonian in
-the particle-hole picture (`ParticleHoleParent{Float64}`) is not tested: if a parameter has an imaginary derivative of
-the Hamiltonian there (a parameter on an imaginary hopping that stands at exactly zero), its log-derivative is lost.
-"""
-function get_Ok(state::GutzwillerProjectedState, S::Matrix{Int64}, Ok)
-    gradient = gutzwiller_log_gradient(state, S)
-    if eltype(Ok) <: Real && !(state.parent isa ParticleHoleParent{Float64})
-        # A real Ok (a real PEPS) can hold the log-derivatives only if they are real. For these kinds of GS they are
-        # computed with complex numbers, so they are real up to rounding at best. Imaginary parts that are exactly
-        # zero pass in any case.
-        largest_imaginary = _largest_entry(imag.(gradient))
-        tolerance = REAL_GRADIENT_TOLERANCE * max(1.0, _largest_entry(gradient))
-        largest_imaginary == 0 || largest_imaginary <= tolerance || throw(ArgumentError(
-            "the log-derivatives of the state are complex (largest imaginary part $largest_imaginary): " *
-            "they do not fit into a real gradient, a complex PEPS is needed",
-        ))
-    end
-    # the log-derivatives of a real state with real parameters are real: a real Ok takes their real part
-    Ok[end-length(gradient)+1:end] .= eltype(Ok) <: Real ? real.(gradient) : gradient
-    return Ok
-end
+_unoccupied_adjoint(parent::ParticleHoleParent) = parent.unoccupied_adjoint
+_unoccupied_adjoint(parent::SlaterParent) = Matrix(adjoint(parent.unoccupied_orbitals))
 
 ###########################################################################################################
 # Proposal: shared steps
@@ -1211,8 +997,7 @@ end
     GutzwillerPicture
 
 The picture in which the proposal of the direct sampling is computed: [`ParticleHolePicture`](@ref) or
-[`MajoranaPicture`](@ref). The kind of the GS picks one of them (`_picture`). The functions that build the start data
-of a sweep have one method per picture.
+[`MajoranaPicture`](@ref), see the top of this file.
 """
 abstract type GutzwillerPicture end
 
@@ -1235,15 +1020,11 @@ _picture(::ParticleHoleParent) = ParticleHolePicture()
 _picture(::Union{SlaterParent,PairedParent}) = MajoranaPicture()
 
 """
-    GutzwillerSweepStart(picture, matrix, pairs, field, sites, up_spins, tilt, partners_per_site, tilt_update_sites)
+    GutzwillerSweepStart
 
 The start data of a sweep of the direct sampling: the GS as it enters the sweep, with the pairs of the factor `F_k`
-and the settings of the proposal it was built with. [`build_sweep_start`](@ref) builds it once per iteration. It is
-never changed afterwards, and all threads read it.
-
-The picture is part of the type: `ParticleHoleSweepStart{T}` for a GS that conserves Sz (`T = Float64` for a real GS,
-`ComplexF64` for a complex one), `MajoranaSweepStart` for every other GS. The constructor takes the pairs in any
-order: it sorts them and fills `first_pair`. The field and the sites are copied.
+and the settings of the proposal it was built with. [`build_sweep_start`](@ref) builds it. It is never changed
+afterwards, and all threads read it.
 """
 struct GutzwillerSweepStart{P<:GutzwillerPicture,T<:Union{Float64,ComplexF64}} <: AbstractGutzwillerSweepStart
     matrix::Matrix{T}                 # particle-hole picture: the correlation matrix C (2N × 2N). Majorana picture: G = 2Γ
@@ -1257,73 +1038,37 @@ struct GutzwillerSweepStart{P<:GutzwillerPicture,T<:Union{Float64,ComplexF64}} <
     partners_per_site::Int            # the partners of every site in the factor F_k (0: no factor),
     tilt_update_sites::Int            # and the sites of the tilt update (0: no tilt update)
 end
-const ParticleHoleSweepStart{T} = GutzwillerSweepStart{ParticleHolePicture,T}
-const MajoranaSweepStart = GutzwillerSweepStart{MajoranaPicture,Float64}
-
-function GutzwillerSweepStart(
-    ::P,
-    matrix::Matrix{T},
-    pairs::Vector{Tuple{Int,Int}},
-    field::AbstractVector{<:Real},
-    sites::AbstractVector{<:Integer},
-    up_spins::Integer,
-    tilt::Bool,
-    partners_per_site::Integer,
-    tilt_update_sites::Integer,
-) where {P<:GutzwillerPicture,T}
-    pairs = sort(pairs)
-    first_pair = [something(findfirst(pair -> pair[1] > position, pairs), length(pairs) + 1) for position in 0:length(sites)]
-    return GutzwillerSweepStart{P,T}(
-        matrix, pairs, first_pair, collect(Float64, field), collect(Int, sites), up_spins, tilt, partners_per_site, tilt_update_sites,
-    )
-end
 
 """
     GutzwillerSamplingCache(start::GutzwillerSweepStart)
 
-One sweep of the direct sampling of a [`GutzwillerProjectedState`](@ref): the GS at the beginning of the sweep
-(`start`, shared by all sweeps and only read) and everything that this sweep writes. The new cache has its own work
-space and stands at the first site. Every sample needs its own cache, so sweeps can run at the same time.
+One sweep of the direct sampling of a [`GutzwillerProjectedState`](@ref), at its first site. Every sample needs its own
+cache: `start` is shared by all sweeps and only read, the work space belongs to this sweep.
 
 The spins are drawn site by site. `projected_conditional_probabilities(cache)` returns the weights of spin up and spin
-down for the next site, and `condition_projected_gaussian!(cache, spin)` fixes its spin. The weight of a spin is the
-norm of the GS with the spins drawn so far and with one parton on each of these sites, times a factor `F_k` for the
-sites not drawn yet. The exact conditional probability of the projected state has no closed form. Four steps bring
-the weights close to it:
-1. The tilt. Before the sweep the GS is multiplied by an operator on every site that does not change the projected
-   state, such that every site holds one parton on average (setting `tilt`).
-2. The factor `F_k`. It estimates the probability that the sites not drawn yet hold one parton each, from single
-   sites and from pairs of sites (setting `partners_per_site`, `0` for no factor).
-3. The tilt update. After every drawn spin the tilt of a few undrawn sites is corrected by one Newton step (setting
-   `tilt_update_sites`, `0` for none).
-4. The field. A PEPS that is sampled with the state puts its preference for one spin on every site into the GS
-   (setting `peps_field`, see [`prepare_sampling!`](@ref)).
-All four change only how the samples are drawn: the importance weights use the weights from which the spins were
-drawn. With a fixed number of up spins, a spin with which this number cannot be reached any more gets no weight.
-
-The picture is part of the type: the sweep of a GS that conserves Sz is a `ParticleHoleSamplingCache`, that of every
-other GS a `MajoranaSamplingCache`.
+down for the next site, and `condition_projected_gaussian!(cache, spin)` fixes its spin. How the weights come about is
+explained at the top of this file (the steps of the proposal). With a fixed number of up spins, a spin with which
+this number cannot be reached any more gets no weight.
 """
 mutable struct GutzwillerSamplingCache{P<:GutzwillerPicture,T,W}
     start::GutzwillerSweepStart{P,T}  # the GS at the beginning of the sweep: shared, only read
-    work::W                           # the work space of the picture: ParticleHoleWork{T} or MajoranaWork
+    work::W                           # the work space of the sweep: a SweepWork
     position::Int                     # the place in the sweep of the site that is drawn next (1 to N)
     up_spins_drawn::Int               # number of up spins drawn so far
     up_proposed::Bool                 # did the candidate up / down of this site get a weight? Only then it can be drawn.
     down_proposed::Bool
 end
 function GutzwillerSamplingCache(start::GutzwillerSweepStart{P,T}) where {P,T}
-    work = _work_space(start)
-    _reset!(work, start)
+    work = SweepWork(start)
     return GutzwillerSamplingCache{P,T,typeof(work)}(start, work, 1, 0, false, false)
 end
 
 # The pairs of sites for the factor F_k (step 2), from the strength of the correlation between every two sites
 # (`strength[l, m]`, sites in the order of the sweep): every site with its `partners_per_site` strongest partners.
 # Returned as (l, m), l < m.
-# Among equally strong partners the one that is drawn earlier comes first. On a symmetric lattice such ties are exact.
-# Without this rule rounding would decide them, and the two pictures, or two machines, would use different pairs.
-function _strongest_pairs(strength::AbstractMatrix{<:Real}; partners_per_site)
+# Among equally strong partners the one that is drawn earlier comes first. Otherwise rounding would decide on a symmetric
+# lattice, and the two pictures, or two machines, would use different pairs.
+function _strongest_pairs(strength::AbstractMatrix{<:Real}, partners_per_site)
     N = size(strength, 1)
     list = Tuple{Int,Int}[]
     for l in 1:N
@@ -1337,24 +1082,18 @@ function _strongest_pairs(strength::AbstractMatrix{<:Real}; partners_per_site)
     return unique!(list)
 end
 
-# The sites of the tilt update (step 3): the `n` entries of `range` with the largest `values` (the squared mean
-# isospins), written into selected[1:n] in rising order. Both pictures choose their sites here.
-# Values that differ by less than the share SQUARED_ISOSPIN_TIE of the largest value count as equal, and among equal
-# sites the one that is drawn earlier wins: the sites are visited in the order in which they are drawn, and a later
-# site enters the full list only if it is larger than the value in the last place of the list by more than this width. It then
-# takes the first place whose value it exceeds by more than the width.
-# So rounding cannot decide between sites that are equal by the symmetry of the lattice. The rule changes only which
-# proposal is used; the probability that the sweep reports is that of the proposal it drew from.
-function _select_largest!(selected, values, range, n)
-    n > 0 || return selected
+# The sites of the tilt update (step 3): the entries of `range` with the largest `values` (the squared mean isospins),
+# as many as `selected` has places, written into it in rising order.
+# Among equal sites (SQUARED_ISOSPIN_TIE) the one that is drawn earlier wins: the sites are visited in the order in which
+# they are drawn, and a later one takes the first place whose value it exceeds by more than the width of a tie.
+function _select_largest!(selected, values, range)
+    n = length(selected)
     largest = 0.0
     @inbounds @simd for l in range
         largest = ifelse(values[l] > largest, values[l], largest)
     end
     tie_width = SQUARED_ISOSPIN_TIE * largest
-    @inbounds for i in 1:n
-        selected[i] = 0
-    end
+    fill!(selected, 0)
     @inbounds for l in range
         value = values[l]
         smallest = selected[n]
@@ -1369,39 +1108,30 @@ function _select_largest!(selected, values, range, n)
             end
         end
     end
-    sort!(view(selected, 1:n))
-    return selected
+    return sort!(selected)
 end
 
 """
-    tilt_gaussian_state(picture, gs; tolerance=TILT_TOLERANCE, maxiter=TILT_MAX_STEPS, cut=TILT_EIGENVALUE_CUT)
-        -> gs, steps, isospin_left
+    tilt_gaussian_state(picture, gs) -> gs, isospin_left
 
 The tilt of a GS (step 1 of the proposal), in both pictures. `gs` is the GS as the build of the start data hands it on
 (see `_gaussian_state_data`): its orbitals and its correlation matrix in the particle-hole picture, the matrix `G = 2Γ`
-in the Majorana picture. Returns the tilted GS in the same form, the number of Newton steps and the largest mean
-isospin of a site that is left.
+in the Majorana picture. Returns the tilted GS in the same form and the largest mean isospin of a site that is left.
 
-The tilted GS is `∏_l exp(-λ_l·τ_l/2) |GS⟩` with the isospin `τ_l` of the site `l`. The isospin is zero on a site with
-one parton, so the tilt does not change the projected state. The `λ_l` are chosen such that the mean isospin vanishes
-on every site: the site then holds one parton on average, and no pair of partons is created or removed on it on
-average. Newton's method finds them: the gradient is the mean `u` of the isospins, the Hessian their covariance `K`.
-Directions in which the covariance is below `cut` do not change the means and are left out of the step: a GS without
-pairing has a fixed number of partons, and a common factor on all sites changes nothing. A step that does not lower
-the largest mean isospin is halved.
+The tilted GS is `∏_l exp(-λ_l·τ_l/2) |GS⟩` with the isospin `τ_l` of the site `l` (see the top of this file). The `λ_l`
+are chosen such that the mean isospin vanishes on every site: the site then holds one parton on average, and no pair of
+partons is created or removed on it on average. Newton's method finds them: the gradient is the mean `u` of the
+isospins, the Hessian their covariance `K`. The constants `TILT_...` say when a step is shortened and when the loop ends.
 
 The loop is the same for both pictures. Each picture supplies the mean and the covariance of the isospins
 (`_isospin_statistics`), the largest mean isospin (`_largest_isospin`) and the GS after a step (`_with_tilt`).
-
-A tilt never changes the projected state, whether it has converged or not. A tilt that did not converge leaves sites
-that do not hold one parton on average, which makes the proposal weaker.
 """
-function tilt_gaussian_state(picture::GutzwillerPicture, gs; tolerance=TILT_TOLERANCE, maxiter=TILT_MAX_STEPS, cut=TILT_EIGENVALUE_CUT)
-    for iteration in 0:maxiter
+function tilt_gaussian_state(picture::GutzwillerPicture, gs)
+    for _ in 1:TILT_MAX_STEPS
         u, K = _isospin_statistics(picture, gs)
-        maximum(abs, u) < tolerance && return gs, iteration, maximum(abs, u)
+        maximum(abs, u) < TILT_TOLERANCE && return gs, maximum(abs, u)
         spectrum = eigen(K)
-        step = spectrum.vectors * ([eigenvalue > cut ? 1 / eigenvalue : 0.0 for eigenvalue in spectrum.values] .* (spectrum.vectors' * u))
+        step = spectrum.vectors * ([eigenvalue > TILT_EIGENVALUE_CUT ? 1 / eigenvalue : 0.0 for eigenvalue in spectrum.values] .* (spectrum.vectors' * u))
         step_size = min(1.0, TILT_LARGEST_STEP / maximum(abs, step))
         while true # halve the step until the largest mean isospin decreases
             new = _with_tilt(picture, gs, step_size .* step)
@@ -1412,13 +1142,13 @@ function tilt_gaussian_state(picture::GutzwillerPicture, gs; tolerance=TILT_TOLE
             step_size /= 2
         end
     end
-    return gs, maxiter, _largest_isospin(picture, gs)
+    return gs, _largest_isospin(picture, gs)
 end
 
 # The tilted GS (see tilt_gaussian_state), with a warning if the tilt did not converge. The warning does not say that
 # the sampling stays exact: a GS without weight at one parton per site has no projected state to sample.
 function _tilted(picture::GutzwillerPicture, gs)
-    tilted, _, isospin_left = tilt_gaussian_state(picture, gs)
+    tilted, isospin_left = tilt_gaussian_state(picture, gs)
     isospin_left > TILT_WARNING_THRESHOLD && @warn "The tilt of the parton state did not converge: the largest mean isospin of a site is $isospin_left. The tilt cannot bring every site to one parton on average, so the proposal is weaker. If the GS has no weight at one parton per site, the projected state is zero and cannot be sampled."
     return tilted
 end
@@ -1428,11 +1158,6 @@ end
 
 Builds the start data of the sweeps of the state for the order `order` of the sites. `field` is the field of step 4,
 one value per site in this order, or `nothing`. The picture is that of the kind of GS that the state holds now.
-
-The steps: the GS from the orbitals that `state.parent` holds, with its sites in natural order
-(`_gaussian_state_data`); the field, if one of its entries is not zero (`_with_field`); the tilt (`_tilted`); then the
-matrix with the sites in the order of the sweep (`_sweep_matrix`), and the pairs of the factor `F_k` from it
-(`_pair_strengths`, `_strongest_pairs`).
 """
 function build_sweep_start(state::GutzwillerProjectedState, order::AbstractVector{<:Integer}, field::Union{Nothing,AbstractVector{<:Real}})
     sort(collect(order)) == 1:state.N || throw(ArgumentError("the sampling order must be a permutation of 1:$(state.N)"))
@@ -1451,9 +1176,10 @@ function build_sweep_start(state::GutzwillerProjectedState, order::AbstractVecto
     end
     tilt && (gs = _tilted(picture, gs))
     matrix = _sweep_matrix(picture, gs, order)
-    pairs = partners_per_site > 0 ? _strongest_pairs(_pair_strengths(picture, matrix); partners_per_site) : Tuple{Int,Int}[]
-    return GutzwillerSweepStart(
-        picture, matrix, pairs, sweep_field, order, _up_spins(parent, state.Nup), tilt, partners_per_site, tilt_update_sites,
+    pairs = sort!(_strongest_pairs(_pair_strengths(picture, matrix), partners_per_site))
+    first_pair = [searchsortedfirst(pairs, (position + 1, 0)) for position in 0:state.N]
+    return GutzwillerSweepStart{typeof(picture),eltype(matrix)}(
+        matrix, pairs, first_pair, sweep_field, collect(Int, order), _up_spins(parent, state.Nup), tilt, partners_per_site, tilt_update_sites,
     )
 end
 
@@ -1477,8 +1203,7 @@ end
     set_sweep_start!(state::GutzwillerProjectedState, order, field) -> GutzwillerSweepStart
 
 Builds the start data of the state for the order `order` and the field `field` (see [`build_sweep_start`](@ref)) and
-stores them in the state. They are complete before they are stored, and stored ones are never changed: new ones take
-their place.
+stores them in the state.
 """
 function set_sweep_start!(state::GutzwillerProjectedState, order::AbstractVector{<:Integer}, field::Union{Nothing,AbstractVector{<:Real}})
     start = build_sweep_start(state, order, field)
@@ -1489,28 +1214,23 @@ end
 # the number of the site that the sweep draws next
 next_site(cache::GutzwillerSamplingCache) = cache.start.sites[cache.position]
 
-# The logs of the weights of spin up and spin down for the next site. This is the one place that asks the picture
-# for a candidate: the checks around it are the same for both pictures.
+# The logs of the weights of spin up and spin down for the next site, -Inf for a spin that is not proposed.
 function _candidate_log_weights!(cache::GutzwillerSamplingCache)
-    start = cache.start
-    cache.position <= length(start.sites) || throw(ArgumentError("all sites have already been drawn"))
-    _prepare_site!(cache.work, start, cache.position)
-    return _candidate_log_weight!(cache, 0), _candidate_log_weight!(cache, 1)
+    cache.position <= length(cache.start.sites) || throw(ArgumentError("all sites have already been drawn"))
+    empty!(cache.work.column_sites)      # the columns kept for the tilt update belong to the site before
+    up, down = _candidate_log_weight!(cache, 0), _candidate_log_weight!(cache, 1)
+    cache.up_proposed, cache.down_proposed = up > -Inf, down > -Inf
+    return up, down
 end
 function _candidate_log_weight!(cache::GutzwillerSamplingCache, spin::Int)
     start, position = cache.start, cache.position
-    spin == 0 ? (cache.up_proposed = false) : (cache.down_proposed = false)
     if start.up_spins != UP_SPINS_NOT_FIXED      # can this number of up spins still be reached?
         up_after = cache.up_spins_drawn + (spin == 0)
         sites_left = length(start.sites) - position
         (up_after > start.up_spins || up_after + sites_left < start.up_spins) && return -Inf
     end
-    result = _evaluate_candidate!(cache.work, start, position, spin)
-    result === nothing && return -Inf
-    spin == 0 ? (cache.up_proposed = true) : (cache.down_proposed = true)
-    log_probability, log_norm_change, log_pair_factor = result
     own_field = spin == 0 ? start.field[position] : -start.field[position]   # the PEPS already contains this site itself
-    return log_probability + log_norm_change + log_pair_factor - own_field
+    return _evaluate_candidate!(cache.work, start, position, spin) - own_field
 end
 
 """
@@ -1545,29 +1265,49 @@ function condition_projected_gaussian!(cache::GutzwillerSamplingCache, spin::Int
 end
 
 ###########################################################################################################
-# Proposal: particle-hole picture
+# Proposal: the block of one site, the only part that differs between the two pictures
 
-# ---- 2 × 2 matrices as tuples (m11, m12, m21, m22), without allocations ----
+# ---- b × b matrices as tuples, row by row, without allocations (b = 2 or 4 modes per site) ----
 
-const Block2{T} = NTuple{4,T}
-@inline _identity2(::Type{T}) where {T} = (one(T), zero(T), zero(T), one(T))
-@inline _mul2(A::Block2, B::Block2) = (A[1] * B[1] + A[2] * B[3], A[1] * B[2] + A[2] * B[4], A[3] * B[1] + A[4] * B[3], A[3] * B[2] + A[4] * B[4])
-@inline _mul2_adjoint(A::Block2, B::Block2) = (A[1] * conj(B[1]) + A[2] * conj(B[2]), A[1] * conj(B[3]) + A[2] * conj(B[4]),
-                                               A[3] * conj(B[1]) + A[4] * conj(B[2]), A[3] * conj(B[3]) + A[4] * conj(B[4]))  # A B†
-@inline _add2(A::Block2, B::Block2) = (A[1] + B[1], A[2] + B[2], A[3] + B[3], A[4] + B[4])
-@inline _adjoint2(A::Block2) = (conj(A[1]), conj(A[3]), conj(A[2]), conj(A[4]))
-@inline _det2(A::Block2) = A[1] * A[4] - A[2] * A[3]
-@inline _inv2(A::Block2) = (d = _det2(A); (A[4] / d, -A[2] / d, -A[3] / d, A[1] / d))
-@inline _one_minus(A::Block2) = (1 - A[1], -A[2], -A[3], 1 - A[4])
-@inline _sandwich(A::Block2, X::Block2, B::Block2) = _mul2_adjoint(_mul2(A, X), B)             # A X B†
-# the Hermitian part of a block whose diagonal is real up to rounding
-@inline _hermitian2(B::Block2{T}) where {T} = (T(real(B[1])), (B[2] + conj(B[3])) / 2, (conj(B[2]) + B[3]) / 2, T(real(B[4])))
-# the adjoint of a matrix; for a real one the transpose, which stays a real BLAS call
-_dagger(X::AbstractMatrix{<:Real}) = transpose(X)
-_dagger(X::AbstractMatrix) = adjoint(X)
+const SiteBlock{L,T} = NTuple{L,T}
+const Block2{T} = NTuple{4,T}      # particle-hole picture: a 2 × 2 block of the correlation matrix C
+const Block4 = NTuple{16,Float64}  # Majorana picture: a 4 × 4 block of G
+@inline _width(::Type{<:NTuple{4,Any}}) = 2
+@inline _width(::Type{<:NTuple{16,Any}}) = 4
+@inline _width(A::SiteBlock) = _width(typeof(A))
+# the block with the entries f(i, j)
+@inline _block(f, ::Type{<:NTuple{4,Any}}) = (f(1, 1), f(1, 2), f(2, 1), f(2, 2))
+@inline _block(f, ::Type{<:NTuple{16,Any}}) = (f(1, 1), f(1, 2), f(1, 3), f(1, 4), f(2, 1), f(2, 2), f(2, 3), f(2, 4),
+                                               f(3, 1), f(3, 2), f(3, 3), f(3, 4), f(4, 1), f(4, 2), f(4, 3), f(4, 4))
+@inline _at(A::SiteBlock, i, j) = @inbounds A[(i-1)*_width(A)+j]
+@inline _identity(::Type{B}) where {T,B<:NTuple{<:Any,T}} = _block((i, j) -> T(i == j), B)
+@inline _dagger(A::Block2) = (conj(A[1]), conj(A[3]), conj(A[2]), conj(A[4]))
+@inline _dagger(A::Block4) = _block((i, j) -> _at(A, j, i), Block4)
+@inline _mul(A::Block2, C::Block2) = (A[1] * C[1] + A[2] * C[3], A[1] * C[2] + A[2] * C[4], A[3] * C[1] + A[4] * C[3], A[3] * C[2] + A[4] * C[4])
+@inline _mul(A::Block4, C::Block4) = _block((i, j) -> _at(A, i, 1) * _at(C, 1, j) + _at(A, i, 2) * _at(C, 2, j) + _at(A, i, 3) * _at(C, 3, j) + _at(A, i, 4) * _at(C, 4, j), Block4)
+@inline _sandwich(A::SiteBlock, X::SiteBlock, B::SiteBlock) = _mul(_mul(A, X), _dagger(B))                 # A X B†
+@inline _det(A::Block2) = A[1] * A[4] - A[2] * A[3]
+@inline _inverse(A::Block2) = (d = _det(A); (A[4] / d, -A[2] / d, -A[3] / d, A[1] / d))
+# an antisymmetric 4 × 4 block has six entries: its Pfaffian, and its inverse with this Pfaffian
+@inline _pfaffian(K::Block4) = K[2] * K[12] - K[3] * K[8] + K[4] * K[7]
+@inline _inverse(K::Block4, pfaffian) = (0.0, -K[12], K[8], -K[7], K[12], 0.0, -K[4], K[3], -K[8], K[4], 0.0, -K[2], K[7], -K[3], K[2], 0.0) ./ pfaffian
+# the part of a block of a site that is left without rounding: Hermitian for C, antisymmetric for G
+@inline _symmetrized(A::Block2) = (A .+ _dagger(A)) ./ 2
+@inline _symmetrized(A::Block4) = (A .- _dagger(A)) ./ 2
 
-# probability that a site with the 2 × 2 block C of the correlation matrix holds one parton: both modes full or both empty
-@inline _single_parton_probability(C::Block2) = real(1 - C[1] - C[4] + 2_det2(C))
+_block_type(::ParticleHolePicture, ::Type{T}) where {T} = Block2{T}
+_block_type(::MajoranaPicture, ::Type{Float64}) = Block4
+# the entry above the diagonal that belongs to the entry x below it: C is Hermitian, G is antisymmetric
+@inline _mirrored(::Type{<:Block2}, x) = conj(x)
+@inline _mirrored(::Type{Block4}, x) = -x
+# rows of the site l, columns of the site m
+@inline _site_block(picture, X, l, m) = _site_block(_block_type(picture, eltype(X)), X, l, m)
+@inline _site_block(::Type{B}, X, l, m) where {B<:SiteBlock} = _block((i, j) -> @inbounds(X[_width(B)*(l-1)+i, _width(B)*(m-1)+j]), B)
+
+# ---- particle-hole picture ----
+
+# probability that a site holds one parton: both modes full or both empty
+@inline _single_parton_probability(C::Block2) = real(1 - C[1] - C[4] + 2_det(C))
 
 # Probability that two sites both hold one parton. Cll, Cmm are the blocks of the two sites, Clm the block between
 # them (rows of l, columns of m). It is the sum over (full, empty) on both sites of det(C - I_empty), four 4 × 4
@@ -1597,9 +1337,518 @@ _dagger(X::AbstractMatrix) = adjoint(X)
     return real(t12 * s34 - t13 * s24 + t14 * s23 + t23 * s14 - t24 * s13 + t34 * s12)
 end
 
+# The spin of a site is fixed: its probability, and the matrix Z with which the matrix of the other sites changes by
+# X Z X†, where X are its columns of this site. Up: both modes are full. Down: both are empty.
+@inline function _fixed_spin(C::Block2, spin)
+    X = spin == 0 ? C : _identity(typeof(C)) .- C
+    return real(_det(X)), spin == 0 ? .-_inverse(X) : _inverse(X)
+end
+
+# the mean isospin of a site: (τ_z, τ_x) for a real GS, (τ_z, τ_x, τ_y) for a complex one
+@inline _isospin(C::Block2{<:Real}) = (C[1] - C[4], C[2] + C[3])
+@inline _isospin(C::Block2{<:Complex}) = (real(C[1] - C[4]), real(C[2] + C[3]), real(im * (C[2] - C[3])))
+
+# Covariance of the isospins τ_a of the site l and τ_b of another site m, row by row: -Re tr(C_lm† σ_a C_lm σ_b), with
+# σ_1 = σ_z, σ_2 = σ_x and σ_3 = σ_y. B is the block C_lm of the correlation matrix.
+@inline function _isospin_covariance(B::Block2{<:Real})
+    B11, B12, B21, B22 = B
+    return (-(B11^2 - B12^2 - B21^2 + B22^2), -2(B11 * B12 - B21 * B22), -2(B11 * B21 - B12 * B22), -2(B11 * B22 + B12 * B21))
+end
+const PAULI_ZXY = ((1.0 + 0.0im, 0.0im, 0.0im, -1.0 + 0.0im), (0.0im, 1.0 + 0.0im, 1.0 + 0.0im, 0.0im), (0.0im, -1.0im, 1.0im, 0.0im))
+@inline function _isospin_covariance(B::Block2{<:Complex})
+    return ntuple(Val(9)) do n
+        X = _mul(_mul(_dagger(B), PAULI_ZXY[(n-1)÷3+1]), _mul(B, PAULI_ZXY[(n-1)%3+1]))
+        -real(X[1] + X[4])
+    end
+end
+
+# the tilt exp(-λ·σ/2) of the two modes of one site, to the given power
+@inline function _tilt_block(λ::NTuple{2,Float64}, power)
+    r = hypot(λ...)
+    c, s = cosh(power * r / 2), sinh(power * r / 2) / r
+    return (c - s * λ[1], -s * λ[2], -s * λ[2], c + s * λ[1])
+end
+@inline function _tilt_block(λ::NTuple{3,Float64}, power)
+    r = hypot(λ...)
+    c, s = cosh(power * r / 2), sinh(power * r / 2) / r
+    return (complex(c - s * λ[1]), -s * complex(λ[2], -λ[3]), -s * complex(λ[2], λ[3]), complex(c + s * λ[1]))
+end
+
+# The tilt exp(-λ·τ/2) of a site with the block C (λ is not zero: the caller leaves such a site out). Returns the matrix Z
+# of the change X Z X† of the correlation matrix before the factors of the tilt (see _fixed_spin and SweepWork), the log
+# of the change of the norm, and the tilt of the site after it. With E = exp(-λ·σ/2) and D = E² - 1 the change is Z = -D (1 + C D)⁻¹, the norm changes by det(1 + C D).
+@inline function _tilt_site(C::Block2, (A, shift), λ)
+    D = _tilt_block(λ, 2) .- _identity(typeof(C))
+    M = _identity(typeof(C)) .+ _mul(C, D)
+    return .-_mul(D, _inverse(M)), log(abs(_det(M))), (_mul(_tilt_block(λ, 1), A), shift)
+end
+
+# ---- Majorana picture ----
+
+#=
+    The matrix G = 2Γ of the Majorana modes is real for every GS, also for one that does not conserve Sz and for one
+    with complex parameters. The operator exp(-λ·τ/2) of the isospin of a site has the matrix
+    (λ_1 J_1 + λ_2 J_2 + λ_3 J_3) / 2 in the four modes of the site, with J_a² = -1 (`_isospin_block` gives the sum).
+=#
+@inline _isospin_block((z, x, y)) = (0.0, z, x, y, -z, 0.0, y, -x, -x, -y, 0.0, z, -y, x, -z, 0.0)
+# the matrix of -σ^z of the spin of a site, in the same convention
+const MINUS_SPIN_Z = (0.0, 1.0, 0.0, 0.0, -1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, -1.0, 0.0, 0.0, 1.0, 0.0)
+
+@inline _isospin(G::Block4) = (-(G[2] + G[12]) / 2, -(G[3] - G[8]) / 2, -(G[4] + G[7]) / 2)
+# the Pfaffian of the block is the mean of the parity (-1)^n of the site
+@inline _single_parton_probability(G::Block4) = (1 - _pfaffian(G)) / 2
+
+# The 2 × 2 minors of a 4 × 4 block with the rows and the columns of each of the six pairs of modes below.
+const MODE_PAIRS = ((1, 2), (3, 4), (1, 3), (2, 4), (1, 4), (2, 3))
+@inline function _minors(B::Block4)
+    return ntuple(Val(36)) do n
+        i, j = MODE_PAIRS[(n-1)÷6+1]
+        k, l = MODE_PAIRS[(n-1)%6+1]
+        _at(B, i, k) * _at(B, j, l) - _at(B, i, l) * _at(B, j, k)
+    end
+end
+# the six entries of an antisymmetric block with which its entries MODE_PAIRS give twice its Pfaffian
+@inline _complement(K::Block4) = (K[12], K[2], -K[8], -K[3], K[7], K[4])
+
+# Probability that two sites both hold one parton: (1 - Pf Gll - Pf Gmm + Pf [Gll Glm; -Glmᵀ Gmm]) / 4. The Pfaffian of
+# the 8 × 8 block is expanded in the number of modes of l that are paired with modes of m: 0, 2 or 4.
+@inline function _pair_probability(Gll::Block4, Gmm::Block4, Glm::Block4)
+    minors = _minors(Glm)
+    a, d = _complement(Gll), _complement(Gmm)
+    row(p) = ntuple(q -> minors[6(p-1)+q], Val(6))
+    det_Glm = minors[1] * minors[8] + minors[2] * minors[7] - minors[3] * minors[10] - minors[4] * minors[9] + minors[5] * minors[12] + minors[6] * minors[11]
+    two_modes = sum(ntuple(p -> a[p] * sum(row(p) .* d), Val(6)))
+    pfaffian_l, pfaffian_m = _pfaffian(Gll), _pfaffian(Gmm)
+    return (1 - pfaffian_l - pfaffian_m + pfaffian_l * pfaffian_m - two_modes + det_Glm) / 4
+end
+
+# the spin of a site is fixed (see the method of the particle-hole picture)
+@inline function _fixed_spin(G::Block4, spin)
+    K = spin == 0 ? G .- MINUS_SPIN_Z : G .+ MINUS_SPIN_Z
+    pfaffian = _pfaffian(K)
+    return -pfaffian / 4, _inverse(K, pfaffian)
+end
+
+# Covariance of the isospins of two different sites, row by row: -tr(J_aᵀ B J_b Bᵀ) / 8 with the block B of G between them.
+@inline function _isospin_covariance(B::Block4)
+    m = _minors(B)
+    signs = (1, 1, 1, -1, 1, 1)    # the entries of J_z, J_x, J_y at MODE_PAIRS, two for each (see _isospin_block)
+    return ntuple(Val(9)) do n
+        p, q = 2((n - 1) ÷ 3), 2((n - 1) % 3)
+        -(m[6p+q+1] + signs[q+2] * m[6p+q+2] + signs[p+2] * (m[6p+q+7] + signs[q+2] * m[6p+q+8])) / 4
+    end
+end
+
+# The tilt exp(-λ·τ/2) of a site (see the method of the particle-hole picture). With r = |λ| and J = λ·J/r its matrix
+# t = tanh(r/2) J changes G to t + (G⁻¹ - t)⁻¹ / cosh(r/2)² on the site. The norm changes by sinh(r/2)² |Pf(G - t⁻¹)|.
+@inline function _tilt_site(G::Block4, (A, shift), λ)
+    r = hypot(λ...)
+    J = _isospin_block(λ ./ r)
+    t, t_inverse = tanh(r / 2) .* J, -coth(r / 2) .* J
+    K = G .- t_inverse
+    pfaffian = _pfaffian(K)
+    difference = t_inverse .- shift
+    W = _mul(t_inverse, _inverse(difference, _pfaffian(difference)))
+    tilt = (_mul(W, A) ./ cosh(r / 2), _symmetrized(t .+ _mul(W, shift) ./ cosh(r / 2)^2))
+    return _inverse(K, pfaffian), log(sinh(r / 2)^2 * abs(pfaffian)), tilt
+end
+
+###########################################################################################################
+# Proposal: the GS before the sweep (tilt, field and pairs)
+
+# Mean u and covariance K of the isospins of one site with the block `block`, written at the entries after `o`.
+# `shift` is added to the fluctuation of every isospin.
+@inline function _write_isospin!(u, K, o, block, shift)
+    mean = _isospin(block)
+    fluctuation = 1 - _single_parton_probability(block)    # the probability of no parton or of two
+    @inbounds for a in eachindex(mean)
+        u[o+a] = mean[a]
+        for b in eachindex(mean)
+            K[o+a, o+b] = (a == b) * (fluctuation + shift) - mean[a] * mean[b]
+        end
+    end
+end
+# the covariance of the isospins of two sites with the block `block` between them, at the rows after `row` and the columns after `col`
+@inline function _write_isospin_covariance!(K, row, col, block)
+    covariance = _isospin_covariance(block)
+    n = length(covariance) == 4 ? 2 : 3
+    @inbounds for a in 1:n, b in 1:n
+        K[row+a, col+b] = covariance[n*(a-1)+b]
+    end
+end
+
+# The matrix of a GS as the build of the start data hands it from step to step (see _gaussian_state_data), and the
+# number of its modes per site
+_state_matrix(::ParticleHolePicture, gs) = gs.correlations
+_state_matrix(::MajoranaPicture, G) = G
+_modes_per_site(::ParticleHolePicture) = 2
+_modes_per_site(::MajoranaPicture) = 4
+
+# mean u and covariance K of the isospins of all sites of the GS: two or three entries per site (see _isospin)
+function _isospin_statistics(picture::GutzwillerPicture, gs)
+    X = _state_matrix(picture, gs)
+    N = size(X, 1) ÷ _modes_per_site(picture)
+    n = length(_isospin(_site_block(picture, X, 1, 1)))
+    u, K = zeros(n * N), zeros(n * N, n * N)
+    for l in 1:N
+        _write_isospin!(u, K, n * (l - 1), _site_block(picture, X, l, l), 0.0)
+        for m in 1:l-1
+            _write_isospin_covariance!(K, n * (m - 1), n * (l - 1), _site_block(picture, X, m, l))
+        end
+    end
+    return u, Symmetric(K, :U)      # only this triangle is filled; its diagonalisation is 8 % faster than with the other
+end
+
+# the largest mean isospin of a site of the GS
+function _largest_isospin(picture::GutzwillerPicture, gs)
+    X = _state_matrix(picture, gs)
+    return maximum(maximum(abs, _isospin(_site_block(picture, X, l, l))) for l in 1:size(X, 1)÷_modes_per_site(picture))
+end
+
+# the matrix of the GS with the sites in the order `sites` in which they are drawn
+function _sweep_matrix(picture::GutzwillerPicture, gs, sites)
+    b = _modes_per_site(picture)
+    modes = [b * (site - 1) + i for site in sites for i in 1:b]
+    return _state_matrix(picture, gs)[modes, modes]
+end
+
+# The strength of the correlation between every two sites, for the choice of the pairs of the factor F_k (see
+# _strongest_pairs): the sum of the squares of the block between the two sites. For a GS that conserves Sz it is 8 times
+# larger in the Majorana picture, so both pictures pick the same pairs.
+function _pair_strengths(picture::GutzwillerPicture, X)
+    N = size(X, 1) ÷ _modes_per_site(picture)
+    return [sum(abs2, _site_block(picture, X, l, m)) for l in 1:N, m in 1:N]
+end
+
+# ---- particle-hole picture ----
+
+# The correlation matrix C = Q Q† of the Slater determinant of the columns of `orbitals`, which need not be orthonormal.
+# It is the product of one matrix with its own adjoint, so it is exactly Hermitian.
+_correlations(orbitals) = (Q = Matrix(qr(orbitals).Q); Q * Q')
+
+# The GS in the particle-hole picture, as the build of the start data hands it from step to step: its occupied
+# orbitals (as columns; after a field or a tilt they are not orthonormal) and its correlation matrix. The sites are in
+# their natural order. The orbitals of the GS itself are those that `parent` holds; they are never written.
+_gaussian_state_data(parent::ParticleHoleParent) =
+    (orbitals=parent.occupied_orbitals, correlations=_correlations(parent.occupied_orbitals))
+
+# The GS with a field (step 4): |GS⟩ -> ∏_l exp(h_l σ^z_l / 2) |GS⟩ with the Pauli matrix σ^z_l of the spin of the
+# site l and h_l = field_by_site[l]. In the particle-hole picture both modes of the site are multiplied by exp(h_l / 2).
+function _with_field(::ParticleHolePicture, gs, field_by_site)
+    orbitals = repeat(exp.(field_by_site ./ 2), inner=2) .* gs.orbitals
+    return (orbitals=orbitals, correlations=_correlations(orbitals))
+end
+
+# The GS after the tilt ∏_l exp(-λ_l·τ_l/2) (see tilt_gaussian_state): the two rows of every site of the orbitals are
+# multiplied by the 2 × 2 matrix of the tilt of the site. λ holds the components of all sites one after the other, in
+# the order of `_isospin`.
+function _with_tilt(::ParticleHolePicture, gs, λ)
+    Φ = gs.orbitals
+    tilted = copy(Φ)
+    for (l, λ_l) in enumerate(Iterators.partition(λ, 2length(λ) ÷ size(Φ, 1)))
+        all(iszero, λ_l) && continue
+        block = _tilt_block(Tuple(λ_l), 1)
+        r1, r2 = Φ[2l-1, :], Φ[2l, :]
+        tilted[2l-1, :] .= block[1] .* r1 .+ block[2] .* r2
+        tilted[2l, :] .= block[3] .* r1 .+ block[4] .* r2
+    end
+    return (orbitals=tilted, correlations=_correlations(tilted))
+end
+
+# the number of up spins of every configuration with a nonzero amplitude (see ParticleHoleParent)
+_up_spins(parent::ParticleHoleParent, Nup) = parent.M ÷ 2
+
+# ---- Majorana picture ----
+
+#=
+    The operators that give zero on the GS, as columns of a 4N × 2N matrix with orthonormal columns: the column
+    (a, b) stands for the operator Σ_m (a[m] f_m + b[m] f†_m). They fix the GS, and the direct sampling starts
+    from them.
+=#
+
+# A Slater determinant has no parton in an empty orbital χ and no room for another one in a filled orbital φ:
+# Σ_m conj(χ[m]) f_m and Σ_m φ[m] f†_m give zero. The orbitals need not be orthonormal.
+function _annihilators(parent::SlaterParent)
+    N = size(parent.occupied_orbitals, 2)
+    basis = svd(parent.occupied_orbitals; full=true).U # the first N columns span the filled orbitals
+    filled, empty = basis[:, 1:N], basis[:, N+1:end]
+    return [conj(empty) zero(filled); zero(empty) filled]
+end
+
+# The GS with pairing has no quasiparticle: the adjoint Σ_m (conj(u[m]) f_m + conj(v[m]) f†_m) of every operator
+# that creates one gives zero.
+_annihilators(parent::PairedParent) = conj(parent.quasiparticles)
+
+# The GS in the Majorana picture, as the build of the start data hands it from step to step: the matrix G = 2Γ with
+# the covariance matrix Γ of the GS. The sites are in their natural order.
+_gaussian_state_data(parent::Union{SlaterParent,PairedParent}) = 2 .* _covariance_matrix(_annihilators(parent))
+
+# The GS after the operator exp(X_l / 2) on every site, where X_l has the 4 × 4 matrix r_l J_l with J_l² = -1.
+# `site_operator(l)` gives cosh(r_l / 2) and the block sinh(r_l / 2) J_l of the site l.
+function _with_site_operators(G, site_operator)
+    numerator, denominator = similar(G), similar(G)
+    for l in 1:size(G, 1)÷4
+        modes = 4l-3:4l
+        cosine, block = site_operator(l)
+        sine = [_at(block, i, j) for i in 1:4, j in 1:4]
+        numerator[modes, :] = cosine .* view(G, modes, :)
+        numerator[modes, modes] += sine
+        denominator[modes, :] = -sine * view(G, modes, :)
+        denominator[modes, modes] += cosine * I
+    end
+    new = numerator / lu!(denominator)
+    return (new .- new') ./ 2
+end
+
+# the GS with a field and the GS after a tilt (see the methods of the particle-hole picture)
+_with_field(::MajoranaPicture, G, h) = _with_site_operators(G, l -> (cosh(h[l] / 2), -sinh(h[l] / 2) .* MINUS_SPIN_Z))
+function _with_tilt(::MajoranaPicture, G, λ)
+    return _with_site_operators(G, function (l)
+        λ_l = (λ[3l-2], λ[3l-1], λ[3l])
+        r = hypot(λ_l...)
+        return cosh(r / 2), (r == 0 ? 0.5 : sinh(r / 2) / r) .* _isospin_block(λ_l)
+    end)
+end
+
+# the number of up spins of every configuration: `Nup` of the state, or UP_SPINS_NOT_FIXED if the state fixes none
+_up_spins(::Union{SlaterParent,PairedParent}, Nup) = something(Nup, UP_SPINS_NOT_FIXED)
+
+# The covariance matrix Γ in the Majorana basis from which the samples are drawn without a field: that of the GS after
+# the tilt of step 1 (or without it), with the sites in their natural order. Only the Majorana picture has one.
+function _tilted_covariance_matrix(parent::Union{SlaterParent,PairedParent}, tilt::Bool)
+    G = _gaussian_state_data(parent)
+    tilt && (G = _tilted(MajoranaPicture(), G))
+    return G ./ 2
+end
+
+###########################################################################################################
+# Proposal: one sweep, the same for both pictures
+
+"""
+    SweepBlocks
+
+What a sweep knows about the sites not drawn yet, besides the matrix itself. The sweep has one of them, and each of the
+two candidates (spin up and spin down on the next site) has its own.
+
+# Fields
+- `site::Vector{B}`, `pair::Vector{B}`: The block of `X̂` of every site, and that between the two sites of every pair.
+- `tilt::Vector{Tuple{B,B}}`: The factor `A_l` and the shift `S_l` of every site (see [`SweepWork`](@ref)).
+"""
+struct SweepBlocks{B<:SiteBlock}
+    site::Vector{B}
+    pair::Vector{B}
+    tilt::Vector{Tuple{B,B}}
+end
+SweepBlocks{B}(n_sites::Int, n_pairs::Int) where {B} =
+    SweepBlocks{B}(fill(_identity(B), n_sites), fill(_identity(B), n_pairs), fill((_identity(B), zero.(_identity(B))), n_sites))
+
+"""
+    SweepCandidate
+
+One candidate: spin up or down on the next site. Its change of `X̂` is a sum of terms: a few from the drawn site, and a
+few from every site whose tilt it updates.
+
+# Fields
+- `blocks::SweepBlocks{B}`: The blocks with the change of the candidate.
+- `x::Matrix{T}`, `y::Matrix{T}`, `n_rows::Int`: The change `Σ_a x[a, :] y[a, :]†` of `X̂`, and the number of its terms.
+- `true_site::Vector{B}`: The block of `X` (with the tilt) of every site not drawn yet.
+- `squared_isospin::Vector{Float64}`: The squared mean isospin of these sites, for the choice of the sites of the tilt update.
+- `single_probability::Vector{Float64}`: The probability of one parton on these sites, at least `WEIGHT_FLOOR`. `_log_pair_factor!` fills it.
+"""
+mutable struct SweepCandidate{B<:SiteBlock,T}
+    const blocks::SweepBlocks{B}
+    const x::Matrix{T}
+    const y::Matrix{T}
+    n_rows::Int
+    const true_site::Vector{B}
+    const single_probability::Vector{Float64}
+    const squared_isospin::Vector{Float64}
+end
+
+"""
+    SweepWork(start::GutzwillerSweepStart)
+
+The work space of one sweep: everything that the sweep writes.
+
+The matrix of the sites not drawn yet, `X = C` or `X = G`, is `X = S + A X̂ A†`. `A` and `S` are block diagonal: they hold
+the tilt updates of every site so far (`A = 1` and `S = 0` at the beginning; `S` stays zero in the particle-hole
+picture). In this form fixing a spin and tilting a site are changes of `X̂` of low rank: with the columns `V` of `X̂` of
+this site, `X̂` changes by `V Z V†`. Only `Z` depends on the picture (`_fixed_spin`, `_tilt_site`).
+
+The change of the drawn candidate is not applied at once: `X̂` is the stored lower triangle plus `pending_x pending_y†`.
+The collected changes are added to the stored triangle before their rank exceeds `_pending_rank` (`_apply_pending!`). A
+step only reads the true columns of its own site and those of the sites whose tilt it updates, and for the message
+(step 5) single blocks between two undrawn sites (`_true_block`). The blocks of the sites and of the pairs are kept up
+to date in every step.
+
+# Fields
+- `stored::Matrix{T}`: The lower triangle of `X̂` without the collected changes.
+- `pending_x::Matrix{T}`, `pending_y::Matrix{T}`, `n_pending::Int`: The collected changes as columns, and their rank.
+- `blocks::SweepBlocks{B}`: The blocks of the true `X̂` (stored plus collected).
+- `candidates::NTuple{2,SweepCandidate{B,T}}`: Spin up and spin down on the next site.
+- `columns::Matrix{T}`, `column_sites::Vector{Int}`: True columns of `X̂`, kept for one step and shared by the two candidates, and the sites they belong to: first the site that is drawn, then sites with a tilt update.
+- `tilt_sites::Vector{Int}`: The sites of the tilt update.
+- `isospin_covariance::Matrix{Float64}`, `isospin_mean::Vector{Float64}`: The covariance and the mean of the isospins of these sites. The mean is overwritten by the Newton step.
+"""
+mutable struct SweepWork{B<:SiteBlock,T}
+    const stored::Matrix{T}
+    const pending_x::Matrix{T}
+    const pending_y::Matrix{T}
+    n_pending::Int
+    const blocks::SweepBlocks{B}
+    const candidates::NTuple{2,SweepCandidate{B,T}}
+    const columns::Matrix{T}
+    const column_sites::Vector{Int}
+    const tilt_sites::Vector{Int}
+    const isospin_covariance::Matrix{Float64}
+    const isospin_mean::Vector{Float64}
+end
+function SweepWork(start::GutzwillerSweepStart{P,T}) where {P,T}
+    B = _block_type(P(), T)
+    b = _width(B)
+    n_sites, n_pairs, n_tilt_sites = length(start.sites), length(start.pairs), start.tilt_update_sites
+    n_modes = b * n_sites
+    n_isospins = length(_isospin(_identity(B))) * n_tilt_sites
+    rank = _candidate_rank(start)
+    candidate() = SweepCandidate{B,T}(SweepBlocks{B}(n_sites, n_pairs), zeros(T, rank, n_modes), zeros(T, rank, n_modes), 0,
+        fill(_identity(B), n_sites), zeros(n_sites), zeros(n_sites))
+    work = SweepWork{B,T}(
+        copy(start.matrix), zeros(T, n_modes, _pending_rank(start)), zeros(T, n_modes, _pending_rank(start)), 0,
+        SweepBlocks{B}(n_sites, n_pairs), (candidate(), candidate()),
+        zeros(T, n_modes, b * (1 + 2n_tilt_sites)), Int[],
+        zeros(Int, n_tilt_sites), zeros(n_isospins, n_isospins), zeros(n_isospins),
+    )
+    for l in 1:n_sites
+        work.blocks.site[l] = _site_block(B, start.matrix, l, l)
+    end
+    for (q, (l, m)) in enumerate(start.pairs)
+        work.blocks.pair[q] = _site_block(B, start.matrix, l, m)
+    end
+    return work
+end
+# the rank of the change of a candidate: the modes of the drawn site and those of the sites whose tilt it updates
+_candidate_rank(start::GutzwillerSweepStart{P}) where {P} = _modes_per_site(P()) * (1 + start.tilt_update_sites)
+# the rank of the collected changes up to which they wait
+_pending_rank(start::GutzwillerSweepStart) = max(PENDING_RANK, _candidate_rank(start))
+
+# the sweep of a GS that conserves Sz, and that of every other GS
+const ParticleHoleSamplingCache = GutzwillerSamplingCache{ParticleHolePicture}
+const MajoranaSamplingCache = GutzwillerSamplingCache{MajoranaPicture}
+
+# The first of the columns of `work.columns` that hold the true columns of X̂ (stored plus collected changes) of the site
+# `site`, on the rows of the sites after the position. They are read once per step.
+function _true_columns!(work::SweepWork{B}, site, position) where {B}
+    b = _width(B)
+    known = findfirst(==(site), work.column_sites)
+    isnothing(known) || return b * (known - 1) + 1
+    push!(work.column_sites, site)
+    c0 = b * (length(work.column_sites) - 1) + 1
+    columns = b*(site-1)+1:b*site
+    rows = b*position+1:size(work.stored, 1)
+    @inbounds for (c, j) in enumerate(columns), i in rows
+        work.columns[i, c0+c-1] = i >= j ? work.stored[i, j] : _mirrored(B, work.stored[j, i])   # only the lower triangle is stored
+    end
+    pending = 1:work.n_pending
+    isempty(pending) || mul!(view(work.columns, rows, c0:c0+b-1), view(work.pending_x, rows, pending), view(work.pending_y, columns, pending)', 1.0, 1.0)
+    return c0
+end
+
+# Σ_{a in terms} x[a, l]  y[a, m]†: the block (rows of the site l, columns of the site m) of the change of the candidate
+@inline function _change(candidate::SweepCandidate{B,T}, l, m, terms) where {B,T}
+    b = _width(B)
+    change = zero.(_identity(B))
+    @inbounds for a in terms
+        change = change .+ _block((i, j) -> @inbounds(candidate.x[a, b*(l-1)+i] * conj(candidate.y[a, b*(m-1)+j])), B)
+    end
+    return change
+end
+
+# The site `site` is changed: X̂ changes by V Ẑ V† with the columns V of X̂ of this site, Ẑ = A† Z A and the factor A of its
+# tilt. This gives b more rows of x and y, and new blocks of all sites after the position.
+function _change_candidate!(work::SweepWork{B}, candidate::SweepCandidate{B}, site, Z, A, position) where {B}
+    b = _width(B)
+    Ẑ_dagger = _dagger(_symmetrized(_sandwich(_dagger(A), Z, _dagger(A))))
+    c0 = _true_columns!(work, site, position)
+    n = candidate.n_rows
+    @inbounds for l in position+1:length(candidate.true_site)
+        V = _block((i, a) -> @inbounds(work.columns[b*(l-1)+i, c0+a-1]), B) .+ _change(candidate, l, site, 1:n)
+        Y = _mul(V, Ẑ_dagger)
+        for i in 1:b, a in 1:b
+            candidate.x[n+a, b*(l-1)+i] = _at(V, i, a)
+            candidate.y[n+a, b*(l-1)+i] = _at(Y, i, a)
+        end
+        candidate.blocks.site[l] = candidate.blocks.site[l] .+ _symmetrized(_mul(V, _dagger(Y)))
+    end
+    candidate.n_rows = n + b
+end
+
+# the block of X of the site l from that of X̂, with the tilt of the site
+@inline _true_site_block(blocks::SweepBlocks, l) = @inbounds ((A, S) = blocks.tilt[l]; S .+ _sandwich(A, blocks.site[l], A))
+
+# the true block and the squared mean isospin of every site not drawn yet
+function _refresh_sites!(candidate::SweepCandidate, position)
+    @inbounds for l in position+1:length(candidate.true_site)
+        block = candidate.true_site[l] = _true_site_block(candidate.blocks, l)
+        candidate.squared_isospin[l] = sum(abs2, _isospin(block))
+    end
+end
+
+# One candidate: the site at the position `position` gets the spin `spin` (0 = up, 1 = down). Returns the log of
+# (probability of this spin in the GS) × (change of the norm by the tilt update) × F_k, or -Inf if the spin is not proposed.
+function _evaluate_candidate!(work::SweepWork, start::GutzwillerSweepStart, position, spin)
+    N = length(start.sites)
+    probability, Z = _fixed_spin(_true_site_block(work.blocks, position), spin)
+    probability > PROBABILITY_FLOOR || return -Inf
+    position == N && return log(probability)
+    candidate = work.candidates[spin+1]
+    candidate.n_rows = 0
+    copyto!(candidate.blocks.site, position + 1, work.blocks.site, position + 1, N - position)
+    copyto!(candidate.blocks.tilt, position + 1, work.blocks.tilt, position + 1, N - position)
+    _change_candidate!(work, candidate, position, Z, work.blocks.tilt[position][1], position)
+    _refresh_sites!(candidate, position)
+    log_norm_change = start.tilt_update_sites > 0 ? _update_tilt!(work, candidate, start, position) : 0.0
+    @inbounds for q in start.first_pair[position+1]:length(start.pairs)
+        candidate.blocks.pair[q] = work.blocks.pair[q] .+ _change(candidate, start.pairs[q]..., 1:candidate.n_rows)
+    end
+    return log(probability) + log_norm_change + (start.partners_per_site > 0 ? _log_pair_factor!(candidate, start, position) : 0.0)
+end
+
+# a product of positive factors as mantissa × 2^exponent: no logarithm per factor, no underflow or overflow
+@inline function _times(mantissa, exponent, x)
+    if !(1 / PRODUCT_RANGE < x < PRODUCT_RANGE)
+        f, e = frexp(x)
+        x = f
+        exponent += e
+    end
+    mantissa *= x
+    if !(1 / PRODUCT_RANGE < mantissa < PRODUCT_RANGE)
+        f, e = frexp(mantissa)
+        mantissa = f
+        exponent += e
+    end
+    return mantissa, exponent
+end
+
+# log F_k = log( ∏_l W_l ∏_pairs P_lm / (W_l W_m) ) for the candidate, over the sites and pairs after the position.
+# W_l is the probability that the site l holds one parton, P_lm that both l and m do.
+function _log_pair_factor!(candidate::SweepCandidate, start::GutzwillerSweepStart, position)
+    (; blocks, true_site, single_probability) = candidate
+    mantissa, exponent = 1.0, 0
+    @inbounds for l in position+1:length(start.sites)
+        single_probability[l] = max(_single_parton_probability(true_site[l]), WEIGHT_FLOOR)
+        mantissa, exponent = _times(mantissa, exponent, single_probability[l])
+    end
+    @inbounds for q in start.first_pair[position+1]:length(start.pairs)
+        l, m = start.pairs[q]
+        pair_probability = _pair_probability(true_site[l], true_site[m], _sandwich(blocks.tilt[l][1], blocks.pair[q], blocks.tilt[m][1]))
+        mantissa, exponent = _times(mantissa, exponent, max(pair_probability, WEIGHT_FLOOR) / (single_probability[l] * single_probability[m]))
+    end
+    return log(mantissa) + exponent * log(2.0)
+end
+
 # Cholesky solve of the symmetric positive n × n system K x = b in place (K is overwritten by its factor, b by x).
-# Returns false if K is not positive definite. Written out because the systems are at most 9 × 9 and the library call
-# allocates.
+# Returns false if K is not positive definite. Written out because the systems are small (9 × 9 with 3 sites) and the
+# library call takes about twice as long for them.
 function _cholesky_solve!(K, b, n)
     @inbounds for j in 1:n
         s = K[j, j]
@@ -1634,1305 +1883,175 @@ function _cholesky_solve!(K, b, n)
     return true
 end
 
-# LU with partial pivoting of the n × n matrix M in place; solves M† X = B for the n × n matrix B (overwritten by X).
-# Returns log |det M|. Written out for the same reason as the Cholesky solve: small systems, no allocation.
-function _lu_solve_adjoint!(M, B, n, pivots)
-    logdet = 0.0
-    @inbounds for k in 1:n
-        pivot = k
-        v = abs(M[k, k])
-        for i in k+1:n
-            abs(M[i, k]) > v && (v = abs(M[i, k]); pivot = i)
-        end
-        pivots[k] = pivot
-        if pivot != k
-            for j in 1:n
-                M[k, j], M[pivot, j] = M[pivot, j], M[k, j]
-            end
-        end
-        logdet += log(abs(M[k, k]))
-        for i in k+1:n
-            M[i, k] /= M[k, k]
-            for j in k+1:n
-                M[i, j] -= M[i, k] * M[k, j]
-            end
-        end
-    end
-    # P M = L U  =>  M† = U† L† P,  M† X = B  <=>  U† Y = B, L† Z = Y, X = P' Z
-    @inbounds for c in 1:n
-        for i in 1:n           # U† Y = B
-            t = B[i, c]
-            for k in 1:i-1
-                t -= conj(M[k, i]) * B[k, c]
-            end
-            B[i, c] = t / conj(M[i, i])
-        end
-        for i in n:-1:1        # L† Z = Y (unit diagonal)
-            t = B[i, c]
-            for k in i+1:n
-                t -= conj(M[k, i]) * B[k, c]
-            end
-            B[i, c] = t
-        end
-        for k in n:-1:1        # X = P' Z: undo the row swaps in reverse
-            pivot = pivots[k]
-            pivot != k && ((B[k, c], B[pivot, c]) = (B[pivot, c], B[k, c]))
-        end
-    end
-    return logdet
-end
-
-# ---- The GS in the particle-hole picture: isospins, tilt, field and pairs ----
-
-_site_block(C, l, m) = @inbounds (C[2l-1, 2m-1], C[2l-1, 2m], C[2l, 2m-1], C[2l, 2m])   # rows of the site l, columns of the site m
-# number of components of the isospin that are used: (τ_z, τ_x) for a real GS, (τ_z, τ_x, τ_y) for a complex one
-_isospin_components(::Type{<:Real}) = 2
-_isospin_components(::Type{<:Complex}) = 3
-
-# the mean isospin of a site from its block of the correlation matrix
-@inline _isospin(C::Block2{<:Real}) = (C[1] - C[4], C[2] + C[3])
-@inline _isospin(C::Block2{<:Complex}) = (real(C[1] - C[4]), real(C[2] + C[3]), real(im * (C[2] - C[3])))
-
-# covariance of the isospins τ_a of the site l and τ_b of another site m: -Re tr(C_lm† σ_a C_lm σ_b), with σ_1 = σ_z,
-# σ_2 = σ_x and σ_3 = σ_y. B is the block C_lm of the correlation matrix. For a real GS as (zz, zx, xz, xx).
-function _isospin_cross_covariance(B::Block2{<:Real})
-    B11, B12, B21, B22 = B
-    zz = -(B11^2 - B12^2 - B21^2 + B22^2)
-    zx = -2(B11 * B12 - B21 * B22)
-    xz = -2(B11 * B21 - B12 * B22)
-    xx = -2(B11 * B22 + B12 * B21)
-    return zz, zx, xz, xx
-end
-const PAULI_ZXY = ((1.0 + 0.0im, 0.0im, 0.0im, -1.0 + 0.0im), (0.0im, 1.0 + 0.0im, 1.0 + 0.0im, 0.0im), (0.0im, -1.0im, 1.0im, 0.0im))
-@inline function _isospin_cross_covariance(B::Block2{<:Complex}, a, b)
-    X = _mul2(_mul2(_adjoint2(B), PAULI_ZXY[a]), _mul2(B, PAULI_ZXY[b]))
-    return -real(X[1] + X[4])
-end
-# write the covariance of the isospins of two sites with the block B into K, at the rows after `row` and the columns after `col`
-@inline function _write_cross_covariance!(K, row, col, B::Block2{<:Real})
-    zz, zx, xz, xx = _isospin_cross_covariance(B)
-    @inbounds (K[row+1, col+1] = zz; K[row+1, col+2] = zx; K[row+2, col+1] = xz; K[row+2, col+2] = xx)
-    return K
-end
-@inline function _write_cross_covariance!(K, row, col, B::Block2{<:Complex})
-    @inbounds for a in 1:3, b in 1:3
-        K[row+a, col+b] = _isospin_cross_covariance(B, a, b)
-    end
-    return K
-end
-
-# Mean u and covariance K of the isospins of all sites of the GS `gs` (see _gaussian_state_data): two entries per site
-# for a real GS, three for a complex one. Both triangles of K are filled.
-function _isospin_statistics(::ParticleHolePicture, gs)
-    C = gs.correlations
-    N = size(C, 1) ÷ 2
-    nc = _isospin_components(eltype(C))
-    u = zeros(nc * N)
-    K = zeros(nc * N, nc * N)
-    for l in 1:N
-        block = _site_block(C, l, l)
-        ul = _isospin(block)
-        e = 1 - _single_parton_probability(block)   # the probability of no parton or of two: the fluctuation of the isospin
-        o = nc * (l - 1)
-        for a in 1:nc
-            u[o+a] = ul[a]
-            for b in 1:nc
-                K[o+a, o+b] = (a == b) * e - ul[a] * ul[b]
-            end
-        end
-        for m in 1:l-1
-            _write_cross_covariance!(K, o, nc * (m - 1), _site_block(C, l, m))
-            for a in 1:nc, b in 1:nc
-                K[nc*(m-1)+b, o+a] = K[o+a, nc*(m-1)+b]
-            end
-        end
-    end
-    return u, Symmetric(K)
-end
-
-# the largest mean isospin of a site of the GS `gs`
-function _largest_isospin(::ParticleHolePicture, gs)
-    C = gs.correlations
-    return maximum(maximum(abs, _isospin(_site_block(C, l, l))) for l in 1:size(C, 1)÷2)
-end
-
-# the tilt exp(-λ·σ/2) of the two modes of one site, with λ = (λ_z, λ_x) or (λ_z, λ_x, λ_y), to the given power
-function _tilt_block(λ_z, λ_x, power)
-    r = hypot(λ_z, λ_x)
-    r == 0 && return (1.0, 0.0, 0.0, 1.0)
-    c = cosh(power * r / 2)
-    s = sinh(power * r / 2) / r
-    return (c - s * λ_z, -s * λ_x, -s * λ_x, c + s * λ_z)
-end
-function _tilt_block(λ_z, λ_x, λ_y, power)
-    r = sqrt(λ_z^2 + λ_x^2 + λ_y^2)
-    r == 0 && return _identity2(ComplexF64)
-    c = cosh(power * r / 2)
-    s = sinh(power * r / 2) / r
-    return (complex(c - s * λ_z), -s * complex(λ_x, -λ_y), -s * complex(λ_x, λ_y), complex(c + s * λ_z))
-end
-
-# The correlation matrix C = Q Q† of the Slater determinant of the columns of `orbitals`, which need not be orthonormal.
-# It is the product of one matrix with its own adjoint, so it is exactly Hermitian.
-_correlations(orbitals) = (Q = Matrix(qr(orbitals).Q); Q * Q')
-
-# The GS in the particle-hole picture, as the build of the start data hands it from step to step: its occupied
-# orbitals (as columns; after a field or a tilt they are not orthonormal) and its correlation matrix. The sites are in
-# their natural order. The orbitals of the GS itself are those that `parent` holds; they are never written.
-_gaussian_state_data(parent::ParticleHoleParent) =
-    (orbitals=parent.occupied_orbitals, correlations=_correlations(parent.occupied_orbitals))
-
-# The GS with a field (step 4): |GS⟩ -> ∏_l exp(h_l σ^z_l / 2) |GS⟩ with the Pauli matrix σ^z_l of the spin of the
-# site l and h_l = field_by_site[l]. In the particle-hole picture both modes of the site are multiplied by exp(h_l / 2).
-function _with_field(::ParticleHolePicture, gs, field_by_site)
-    orbitals = repeat(exp.(field_by_site ./ 2), inner=2) .* gs.orbitals
-    return (orbitals=orbitals, correlations=_correlations(orbitals))
-end
-
-# The GS after the tilt ∏_l exp(-λ_l·τ_l/2) (see tilt_gaussian_state): the two rows of every site of the orbitals are
-# multiplied by the 2 × 2 matrix of the tilt of the site. λ holds (λ_z, λ_x) of all sites one after the other for a
-# real GS, and (λ_z, λ_x, λ_y) for a complex one.
-function _with_tilt(::ParticleHolePicture, gs, λ)
-    Φ = gs.orbitals
-    nc = _isospin_components(eltype(Φ))
-    tilted = copy(Φ)
-    for l in 1:size(Φ, 1)÷2
-        block = _tilt_block(ntuple(a -> λ[nc*(l-1)+a], nc)..., 1)
-        r1, r2 = Φ[2l-1, :], Φ[2l, :]
-        tilted[2l-1, :] .= block[1] .* r1 .+ block[2] .* r2
-        tilted[2l, :] .= block[3] .* r1 .+ block[4] .* r2
-    end
-    return (orbitals=tilted, correlations=_correlations(tilted))
-end
-
-# the correlation matrix of the GS with the sites in the order `sites` in which they are drawn
-function _sweep_matrix(::ParticleHolePicture, gs, sites)
-    rows = [2site - 2 + s for site in sites for s in 1:2]
-    return gs.correlations[rows, rows]
-end
-
-# The strength of the correlation between every two sites, for the choice of the pairs of the factor F_k (see
-# _strongest_pairs). In the particle-hole picture it is the sum of the squares of the block of the correlation matrix
-# between the two sites.
-function _pair_strengths(::ParticleHolePicture, C)
-    N = size(C, 1) ÷ 2
-    return [sum(abs2, _site_block(C, l, m)) for l in 1:N, m in 1:N]
-end
-
-# The number of up spins of every configuration with a nonzero amplitude: after the particle-hole map a state with
-# M particles has M / 2 up spins (see ParticleHoleParent). `Nup` of the state is not needed.
-_up_spins(parent::ParticleHoleParent, Nup) = parent.M ÷ 2
-
-# ---- One sweep in the particle-hole picture ----
-
-# number of rank-1 terms by which a candidate changes the correlation matrix: 2 for the fixed spin and 2 per site
-# whose tilt is updated
-_factors_per_candidate(tilt_update_sites::Int) = 2 + 2tilt_update_sites
-
-"""
-    ParticleHoleWork(start::ParticleHoleSweepStart)
-
-The work space of one sweep in the particle-hole picture: everything that the sweep writes.
-
-The correlation matrix of the sites not drawn yet is `C = A Ĉ A†`, where `A` is block diagonal with the product `A_l`
-of the tilt updates of the site `l` so far (the identity at the beginning). Fixing a spin and updating tilts are
-Hermitian changes of `Ĉ` of low rank: fixing the spin of the site at the position `k` adds `W Z W†` with the two
-columns `W` of `Ĉ` of this site, a tilt update adds `V Z_b V†` with the columns `V` of its sites. A candidate (spin up
-or down for the next site) keeps its change as factors `X Y†` with `X = W` or `V` and `Y = X Z`.
-
-The change of the drawn candidate is not applied at once: `Ĉ` is the stored lower triangle plus
-`pending_x pending_y†`. The collected changes are added to the stored lower triangle when their rank reaches
-`PARTICLE_HOLE_PENDING_RANK` (`_apply_pending!`). A step only reads the two true columns of its own site and those of
-the sites whose tilt it updates. The 2 × 2 blocks of the sites and of the pairs are kept up to date in every step.
-
-# Fields
-The matrix and the changes that wait:
-- `stored::Matrix{T}`: The lower triangle of `Ĉ` without the collected changes.
-- `site_tilt::Vector{Block2{T}}`: The tilt `A_l` of every site.
-- `pending_x::Matrix{T}`, `pending_y::Matrix{T}`, `n_pending::Int`: The collected changes `pending_x pending_y†` as columns, and their rank.
-The blocks and columns of the true `Ĉ` (stored plus collected):
-- `site_blocks::Vector{Block2{T}}`, `pair_blocks::Vector{Block2{T}}`: The 2 × 2 block of every site, and the block between the two sites of every pair.
-- `site_columns::Matrix{T}`: The two columns of the site that is drawn (`W`).
-- `tilt_columns::Matrix{T}`, `tilt_column_sites::Vector{Int}`, `n_tilt_columns::Int`: The columns of the sites with a tilt update, kept for one step, with the sites they belong to and their number.
-- `update_columns::Matrix{T}`, `update_scratch::Matrix{T}`: The columns `V` of the sites of the tilt update that is built, and scratch space for a product `X Z`.
-For each of the two candidates (index 1 for up, 2 for down):
-- `factor_x::Array{T,3}`, `factor_y::Array{T,3}`, `n_factors::Vector{Int}`: The change of `Ĉ` as `Σ_a factor_x[a, :, candidate] factor_y[a, :, candidate]†`, and the number of its terms.
-- `changed_sites::Matrix{Int}`, `new_tilt::Matrix{Block2{T}}`, `old_tilt::Matrix{Block2{T}}`, `n_changed::Vector{Int}`: The sites whose tilt the candidate changes, their tilt after and before, and their number.
-- `candidate_site_blocks::Matrix{Block2{T}}`, `candidate_pair_blocks::Matrix{Block2{T}}`: The blocks of the sites and of the pairs with the change of the candidate.
-- `single_probability::Matrix{Float64}`: The probability of one parton on every site not drawn yet.
-The tilt update of the candidate that is evaluated:
-- `squared_isospin::Vector{Float64}`: The squared mean isospin of every site not drawn yet.
-- `tilt_sites::Vector{Int}`: The sites of the tilt update.
-- `isospin_covariance::Matrix{Float64}`, `isospin_mean::Vector{Float64}`: The covariance and the mean of the isospins of these sites. The mean is overwritten by the Newton step.
-- `small_Z::Matrix{T}`, `small_M::Matrix{T}`, `small_B::Matrix{T}`, `pivots::Vector{Int}`: The small systems of a change of `Ĉ` (`Z`, `M = I + Ĉ_SS D` and `D` of `_update_tilt!`), and the pivots of the LU factorization.
-
-"""
-mutable struct ParticleHoleWork{T}
-    stored::Matrix{T}
-    site_tilt::Vector{Block2{T}}
-    # collected changes pending_x pending_y† and their rank
-    pending_x::Matrix{T}
-    pending_y::Matrix{T}
-    n_pending::Int
-    # true blocks of Ĉ (stored + collected)
-    site_blocks::Vector{Block2{T}}
-    pair_blocks::Vector{Block2{T}}
-    site_columns::Matrix{T}                                      # true Ĉ[:, modes of the current site]
-    # true columns of the sites with a tilt update, kept for one step
-    tilt_columns::Matrix{T}
-    tilt_column_sites::Vector{Int}
-    n_tilt_columns::Int
-    # columns of the sites of the tilt update that is built, and V Z_b
-    update_columns::Matrix{T}
-    update_scratch::Matrix{T}
-    # for each candidate 1 (up), 2 (down)
-    # change of Ĉ: Σ_a factor_x[a, :, candidate] factor_y[a, :, candidate]†
-    factor_x::Array{T,3}
-    factor_y::Array{T,3}
-    n_factors::Vector{Int}
-    # changes of the tilts
-    changed_sites::Matrix{Int}
-    new_tilt::Matrix{Block2{T}}
-    old_tilt::Matrix{Block2{T}}
-    n_changed::Vector{Int}
-    candidate_site_blocks::Matrix{Block2{T}}
-    candidate_pair_blocks::Matrix{Block2{T}}
-    single_probability::Matrix{Float64}
-    squared_isospin::Vector{Float64}
-    tilt_sites::Vector{Int}                                      # sites of the tilt update
-    # covariance and mean of their isospins, then the Newton step
-    isospin_covariance::Matrix{Float64}
-    isospin_mean::Vector{Float64}
-    # small systems of a change of Ĉ
-    small_Z::Matrix{T}
-    small_M::Matrix{T}
-    small_B::Matrix{T}
-    pivots::Vector{Int}
-end
-function ParticleHoleWork(start::ParticleHoleSweepStart{T}) where {T}
-    n_sites = length(start.sites)
-    n_modes = 2n_sites
-    n_pairs = length(start.pairs)
-    n_tilt_sites = max(start.tilt_update_sites, 1)
-    n_tilt_modes = 2n_tilt_sites
-    n_isospins = _isospin_components(T) * n_tilt_sites
-    factors_per_candidate = _factors_per_candidate(start.tilt_update_sites)
-    capacity = max(PARTICLE_HOLE_PENDING_RANK, factors_per_candidate) + factors_per_candidate
-    identity_block = _identity2(T)
-    return ParticleHoleWork{T}(
-        # stored, site_tilt
-        zeros(T, n_modes, n_modes), fill(identity_block, n_sites),
-        # pending_x, pending_y, n_pending
-        zeros(T, n_modes, capacity), zeros(T, n_modes, capacity), 0,
-        # site_blocks, pair_blocks, site_columns
-        fill(identity_block, n_sites), fill(identity_block, n_pairs), zeros(T, n_modes, 2),
-        # tilt_columns, tilt_column_sites, n_tilt_columns
-        zeros(T, n_modes, 2 * 2n_tilt_sites), zeros(Int, 2n_tilt_sites), 0,
-        # update_columns, update_scratch
-        zeros(T, n_modes, n_tilt_modes), zeros(T, n_modes, n_tilt_modes),
-        # factor_x, factor_y, n_factors
-        zeros(T, factors_per_candidate, n_modes, 2), zeros(T, factors_per_candidate, n_modes, 2), zeros(Int, 2),
-        # changed_sites, new_tilt, old_tilt, n_changed
-        zeros(Int, n_tilt_sites, 2), fill(identity_block, n_tilt_sites, 2), fill(identity_block, n_tilt_sites, 2), zeros(Int, 2),
-        # candidate_site_blocks, candidate_pair_blocks, single_probability, squared_isospin
-        fill(identity_block, n_sites, 2), fill(identity_block, n_pairs, 2), zeros(n_sites, 2), zeros(n_sites),
-        # tilt_sites, isospin_covariance, isospin_mean
-        zeros(Int, n_tilt_sites), zeros(n_isospins, n_isospins), zeros(n_isospins),
-        # small_Z, small_M, small_B, pivots
-        zeros(T, n_tilt_modes, n_tilt_modes), zeros(T, n_tilt_modes, n_tilt_modes), zeros(T, n_tilt_modes, n_tilt_modes),
-        zeros(Int, n_tilt_modes),
-    )
-end
-
-# the sweep of a GS that conserves Sz, real (T = Float64) or complex (T = ComplexF64)
-const ParticleHoleSamplingCache{T} = GutzwillerSamplingCache{ParticleHolePicture,T,ParticleHoleWork{T}}
-_work_space(start::ParticleHoleSweepStart) = ParticleHoleWork(start)
-
-# the entry (i, j) of the Hermitian matrix Ĉ of which only the lower triangle is stored
-@inline _stored(Ĉ, i, j) = @inbounds i >= j ? Ĉ[i, j] : conj(Ĉ[j, i])
-
-# back to the beginning of the sweep
-function _reset!(work::ParticleHoleWork{T}, start::ParticleHoleSweepStart{T}) where {T}
-    copyto!(work.stored, start.matrix)
-    fill!(work.site_tilt, _identity2(T))
-    work.n_pending = 0
-    for l in 1:length(start.sites)
-        work.site_blocks[l] = _site_block(start.matrix, l, l)
-    end
-    for (q, (l, m)) in enumerate(start.pairs)
-        work.pair_blocks[q] = _site_block(start.matrix, l, m)
-    end
-    return work
-end
-
-# the true columns `j0, j0+1` of Ĉ (stored plus collected changes) on the rows `rows`, into `out[rows, c0:c0+1]`
-function _true_columns!(out, c0, work::ParticleHoleWork, j0, rows)
-    @inbounds for c in 0:1, i in rows
-        out[i, c0+c] = _stored(work.stored, i, j0 + c)
-    end
-    work.n_pending > 0 && mul!(view(out, rows, c0:c0+1), view(work.pending_x, rows, 1:work.n_pending), _dagger(view(work.pending_y, j0:j0+1, 1:work.n_pending)), 1.0, 1.0)
-    return out
-end
-# The first of the two columns of `work.tilt_columns` that hold the true columns of the site `site`. They are read
-# once per step and shared by the two candidates.
-function _cached_columns(work::ParticleHoleWork, site, rows)
-    for i in 1:work.n_tilt_columns
-        work.tilt_column_sites[i] == site && return 2i - 1
-    end
-    work.n_tilt_columns += 1
-    c0 = 2work.n_tilt_columns - 1
-    work.tilt_column_sites[work.n_tilt_columns] = site
-    _true_columns!(work.tilt_columns, c0, work, 2site - 1, rows)
-    return c0
-end
-
-# Σ_{a in factors} X_a[l] Y_a[m]†: the 2 × 2 block (rows of the site l, columns of the site m) of the change of the
-# candidate
-@inline function _factor_block(work::ParticleHoleWork{T}, candidate, l, m, factors) where {T}
-    x1 = x2 = x3 = x4 = zero(T)
-    @inbounds for a in factors
-        l1 = work.factor_x[a, 2l-1, candidate]
-        l2 = work.factor_x[a, 2l, candidate]
-        m1 = conj(work.factor_y[a, 2m-1, candidate])
-        m2 = conj(work.factor_y[a, 2m, candidate])
-        x1 += l1 * m1
-        x2 += l1 * m2
-        x3 += l2 * m1
-        x4 += l2 * m2
-    end
-    return (x1, x2, x3, x4)
-end
-
-# Append the factors (X, Y) = (cols, cols * Zm) on the rows `rows` to the change of the candidate (cols: rows × kk,
-# Zm: kk × kk). `YZ` is scratch space for the product. Returns the indices of the new factors.
-function _add_factors!(work::ParticleHoleWork, candidate, cols, Zm, kk, rows, YZ)
-    c0 = work.n_factors[candidate]
-    mul!(view(YZ, rows, 1:kk), view(cols, rows, 1:kk), view(Zm, 1:kk, 1:kk))
-    @inbounds for a in 1:kk, r in rows
-        work.factor_x[c0+a, r, candidate] = cols[r, a]
-        work.factor_y[c0+a, r, candidate] = YZ[r, a]
-    end
-    work.n_factors[candidate] = c0 + kk
-    return c0+1:c0+kk
-end
-
-# The tilt changes of a candidate are applied to work.site_tilt while the candidate is evaluated, undone afterwards and
-# applied again if the candidate is drawn.
-function _apply_tilt!(work::ParticleHoleWork, candidate)
-    @inbounds for i in 1:work.n_changed[candidate]
-        work.site_tilt[work.changed_sites[i, candidate]] = work.new_tilt[i, candidate]
-    end
-end
-function _undo_tilt!(work::ParticleHoleWork, candidate)
-    @inbounds for i in work.n_changed[candidate]:-1:1
-        work.site_tilt[work.changed_sites[i, candidate]] = work.old_tilt[i, candidate]
-    end
-end
-function _set_tilt!(work::ParticleHoleWork, candidate, site, new)
-    i = work.n_changed[candidate] += 1
-    work.changed_sites[i, candidate] = site
-    work.old_tilt[i, candidate] = work.site_tilt[site]
-    work.new_tilt[i, candidate] = new
-    work.site_tilt[site] = new
-end
-
-@inline _squared_isospin(C::Block2) = sum(abs2, _isospin(C))          # squared mean isospin of a site
-
-# the probability of one parton and the squared mean isospin of every site not drawn yet, for the candidate
-# (work.site_tilt holds the tilt of the candidate)
-function _refresh_sites!(work::ParticleHoleWork, position, N, candidate)
-    @inbounds for l in position+1:N
-        C = _sandwich(work.site_tilt[l], work.candidate_site_blocks[l, candidate], work.site_tilt[l])
-        work.single_probability[l, candidate] = _single_parton_probability(C)
-        work.squared_isospin[l] = _squared_isospin(C)
-    end
-end
-
-# Before the candidates of the site at the position `position`: the two true columns of the site. The columns kept for
-# the tilt update belong to the site before and are dropped.
-function _prepare_site!(work::ParticleHoleWork, start::ParticleHoleSweepStart, position)
-    work.n_tilt_columns = 0
-    _true_columns!(work.site_columns, 1, work, 2position - 1, 2position-1:2length(start.sites))
-    return
-end
-
-# One candidate: the site at the position `position` gets the spin `spin` (0 = up, 1 = down; in the work space the
-# candidate has the index spin + 1). Returns the log of the probability of this spin in the GS, the log of the change
-# of the norm by the tilt update, and the log of the factor F_k (0 without the factor); or nothing if the spin is not
-# proposed. In the comments, k is the position, A_k the tilt of the site and Ĉ_kk its block.
-function _evaluate_candidate!(work::ParticleHoleWork, start::ParticleHoleSweepStart, position, spin)
-    N = length(start.sites)
-    candidate = spin + 1
-    Ak = work.site_tilt[position]
-    Ĉ_kk = work.site_blocks[position]
-    Ckk = _sandwich(Ak, Ĉ_kk, Ak)
-    if candidate == 1   # up: both modes full,  C' = A (Ĉ - Ĉ_:k Ĉ_kk^-1 Ĉ_k:) A†
-        probability = real(_det2(Ckk))
-        Z = _inv2(Ĉ_kk)
-        Z = (-Z[1], -Z[2], -Z[3], -Z[4])
-    else        # down: both modes empty, C' = A (Ĉ + Ĉ_:k A_k†(I - C_kk)^-1 A_k Ĉ_k:) A†
-        probability = real(_det2(_one_minus(Ckk)))
-        Z = _sandwich(_adjoint2(Ak), _inv2(_one_minus(Ckk)), _adjoint2(Ak))
-    end
-    probability > PROBABILITY_FLOOR || return nothing
-    work.n_factors[candidate] = 0
-    work.n_changed[candidate] = 0
-    position == N && return (log(probability), 0.0, 0.0)
-    rows = 2position+1:2N
-    Zm = work.small_Z
-    Z = _hermitian2(Z)
-    Zm[1, 1] = Z[1]
-    Zm[2, 2] = Z[4]
-    Zm[1, 2] = Z[2]
-    Zm[2, 1] = Z[3]
-    _add_factors!(work, candidate, work.site_columns, Zm, 2, rows, work.update_scratch)
-    @inbounds for l in position+1:N
-        work.candidate_site_blocks[l, candidate] = _add2(work.site_blocks[l], _hermitian2(_factor_block(work, candidate, l, l, 1:2)))
-    end
-    _refresh_sites!(work, position, N, candidate)
-    log_norm_change = 0.0
-    if start.tilt_update_sites > 0
-        log_norm_change += _update_tilt!(work, start, position, candidate)
-    end
-    use_pair_factor = start.partners_per_site > 0
-    log_pair_factor = use_pair_factor ? _log_pair_factor!(work, start, position, candidate) : 0.0
-    use_pair_factor || _candidate_pairs!(work, start, position, candidate)
-    _undo_tilt!(work, candidate)
-    return (log(probability), log_norm_change, log_pair_factor)
-end
-
-# the blocks of the pairs with the change of the candidate
-function _candidate_pairs!(work::ParticleHoleWork, start::ParticleHoleSweepStart, position, candidate)
-    factors = 1:work.n_factors[candidate]
-    @inbounds for q in start.first_pair[position+1]:length(start.pairs)
-        l, m = start.pairs[q]
-        work.candidate_pair_blocks[q, candidate] = _add2(work.pair_blocks[q], _factor_block(work, candidate, l, m, factors))
-    end
-end
-
-# a product of positive factors as mantissa × 2^exponent: no logarithm per factor, no underflow or overflow
-@inline function _times(mantissa, exponent, x)
-    if !(1 / PRODUCT_RANGE < x < PRODUCT_RANGE)
-        f, e = frexp(x)
-        x = f
-        exponent += e
-    end
-    mantissa *= x
-    if !(1 / PRODUCT_RANGE < mantissa < PRODUCT_RANGE)
-        f, e = frexp(mantissa)
-        mantissa = f
-        exponent += e
-    end
-    return mantissa, exponent
-end
-
-# log F_k = log( ∏_l W_l ∏_pairs P_lm / (W_l W_m) ) for the candidate, over the sites and pairs after the position.
-# W_l is the probability that the site l holds one parton, P_lm that both l and m do. (work.site_tilt holds the tilt
-# of the candidate.)
-function _log_pair_factor!(work::ParticleHoleWork, start::ParticleHoleSweepStart, position, candidate)
-    N = length(start.sites)
-    mantissa = 1.0
-    exponent = 0
-    @inbounds for l in position+1:N
-        probability = max(work.single_probability[l, candidate], WEIGHT_FLOOR)
-        work.single_probability[l, candidate] = probability
-        mantissa, exponent = _times(mantissa, exponent, probability)
-    end
-    _candidate_pairs!(work, start, position, candidate)
-    @inbounds for q in start.first_pair[position+1]:length(start.pairs)
-        l, m = start.pairs[q]
-        Al = work.site_tilt[l]
-        Am = work.site_tilt[m]
-        pair_probability = _pair_probability(_sandwich(Al, work.candidate_site_blocks[l, candidate], Al), _sandwich(Am, work.candidate_site_blocks[m, candidate], Am), _sandwich(Al, work.candidate_pair_blocks[q, candidate], Am))
-        mantissa, exponent = _times(mantissa, exponent, max(pair_probability, WEIGHT_FLOOR) / (work.single_probability[l, candidate] * work.single_probability[m, candidate]))
-    end
-    return log(mantissa) + exponent * log(2.0)
-end
-
 # One Newton step of the tilt (step 3) for the candidate, on the sites not drawn yet with the largest mean isospin.
-# Returns the log of the change of the norm. In the comments, S are these sites and V their columns.
-function _update_tilt!(work::ParticleHoleWork{T}, start::ParticleHoleSweepStart{T}, position, candidate) where {T}
+# Returns the log of the change of the norm.
+function _update_tilt!(work::SweepWork{B}, candidate::SweepCandidate{B}, start::GutzwillerSweepStart, position) where {B}
+    b = _width(B)
     N = length(start.sites)
     n = min(start.tilt_update_sites, N - position)
-    kk = 2n
-    nc = _isospin_components(T)
-    nk = nc * n
-    tilt_sites = view(work.tilt_sites, 1:n)
-    _select_largest!(tilt_sites, work.squared_isospin, position+1:N, n)
-    rows = 2position+1:2N
-    V = work.update_columns
-    factors = 1:work.n_factors[candidate]
-    @inbounds for i in 1:n          # V = columns of the sites S of Ĉ for this candidate: true Ĉ[:, S] + the factors of the candidate so far
-        site = tilt_sites[i]
-        c0 = _cached_columns(work, site, rows)
-        for c in 1:2
-            j = 2site - 2 + c
-            for r in rows
-                x = work.tilt_columns[r, c0+c-1]
-                for a in factors
-                    x += work.factor_x[a, r, candidate] * conj(work.factor_y[a, j, candidate])
-                end
-                V[r, 2i-2+c] = x
-            end
-        end
-    end
-    # mean u and covariance K of the isospins of the sites S; the Newton step is λ = K^-1 u
-    K = work.isospin_covariance
-    step = work.isospin_mean
+    sites = view(work.tilt_sites, 1:n)
+    _select_largest!(sites, candidate.squared_isospin, position+1:N)
+    # mean u and covariance K of the isospins of these sites; the Newton step is λ = K⁻¹ u
+    K, step = work.isospin_covariance, work.isospin_mean
+    n_components = length(_isospin(_identity(B)))
+    tilt = candidate.blocks.tilt
     @inbounds for i in 1:n
-        site = tilt_sites[i]
-        As = work.site_tilt[site]
-        C = _sandwich(As, work.candidate_site_blocks[site, candidate], As)
-        e = 1 - work.single_probability[site, candidate]
-        u = _isospin(C)
-        oi = nc * (i - 1)
-        for a in 1:nc
-            step[oi+a] = u[a]
-            for c in 1:nc
-                K[oi+a, oi+c] = (a == c) * (e + ISOSPIN_COVARIANCE_SHIFT) - u[a] * u[c]
-            end
-        end
+        _write_isospin!(step, K, n_components * (i - 1), candidate.true_site[sites[i]], ISOSPIN_COVARIANCE_SHIFT)
         for j in 1:i-1
-            other_site = tilt_sites[j]
-            _write_cross_covariance!(K, oi, nc * (j - 1), _sandwich(As, (V[2site-1, 2j-1], V[2site-1, 2j], V[2site, 2j-1], V[2site, 2j]), work.site_tilt[other_site]))
+            c0 = _true_columns!(work, sites[j], position)
+            block = _block((r, c) -> @inbounds(work.columns[b*(sites[i]-1)+r, c0+c-1]), B) .+ _change(candidate, sites[i], sites[j], 1:b)
+            _write_isospin_covariance!(K, n_components * (i - 1), n_components * (j - 1), _sandwich(tilt[sites[i]][1], block, tilt[sites[j]][1]))
         end
     end
-    _cholesky_solve!(K, step, nk) || return 0.0
-    largest = 0.0
-    for i in 1:nk
-        largest = max(largest, abs(step[i]))
+    _cholesky_solve!(K, step, n_components * n) || return 0.0
+    largest = maximum(abs, view(step, 1:n_components*n))
+    scale = largest > TILT_UPDATE_LARGEST_STEP ? TILT_UPDATE_LARGEST_STEP / largest : 1.0
+    # the tilts are applied one after the other: each sees the matrix with the ones before it
+    log_norm_change = 0.0
+    @inbounds for (i, site) in enumerate(sites)
+        λ = ntuple(a -> scale * step[n_components*(i-1)+a], Val(n_components))
+        all(x -> abs(x) < eps(), λ) && continue      # this tilt is 1 up to rounding
+        Z, log_norm_factor, new_tilt = _tilt_site(_true_site_block(candidate.blocks, site), tilt[site], λ)
+        _change_candidate!(work, candidate, site, Z, tilt[site][1], position)
+        tilt[site] = new_tilt
+        log_norm_change += log_norm_factor
     end
-    # no component of the step exceeds TILT_UPDATE_LARGEST_STEP
-    if largest > TILT_UPDATE_LARGEST_STEP
-        for i in 1:nk
-            step[i] = TILT_UPDATE_LARGEST_STEP * step[i] / largest
-        end
-    end
-    # D = A†(E² - I)A per site with the tilt E = exp(-λ·σ/2), M = I + Ĉ_SS D, Z_b = -D M^-1, log of the norm change = log det M
-    M = work.small_M
-    B = work.small_B
-    Zm = work.small_Z
-    @inbounds for i in 1:n
-        site = tilt_sites[i]
-        As = work.site_tilt[site]
-        tilt_squared = _tilt_block(ntuple(a -> step[nc*(i-1)+a], Val(_isospin_components(T)))..., 2)
-        D = _sandwich(_adjoint2(As), (tilt_squared[1] - 1, tilt_squared[2], tilt_squared[3], tilt_squared[4] - 1), _adjoint2(As))
-        for j in 1:kk
-            B[j, 2i-1] = zero(T)
-            B[j, 2i] = zero(T)
-        end
-        B[2i-1, 2i-1] = D[1]
-        B[2i-1, 2i] = D[2]
-        B[2i, 2i-1] = D[3]
-        B[2i, 2i] = D[4]
-    end
-    @inbounds for j in 1:kk, i in 1:kk
-        mode = 2tilt_sites[(i + 1) ÷ 2] - isodd(i)
-        x = T(i == j)
-        for a in 1:kk
-            x += V[mode, a] * B[a, j]
-        end
-        M[i, j] = x
-    end
-    log_norm_change = _lu_solve_adjoint!(M, B, kk, work.pivots)           # B <- M†^-1 D, so Z_b = -B†
-    @inbounds for j in 1:kk, i in 1:kk
-        Zm[i, j] = -(conj(B[j, i]) + B[i, j]) / 2
-    end
-    @inbounds for i in 1:n
-        site = tilt_sites[i]
-        _set_tilt!(work, candidate, site, _mul2(_tilt_block(ntuple(a -> step[nc*(i-1)+a], Val(_isospin_components(T)))..., 1), work.site_tilt[site]))
-    end
-    new = _add_factors!(work, candidate, V, Zm, kk, rows, work.update_scratch)
-    @inbounds for l in position+1:N
-        work.candidate_site_blocks[l, candidate] = _add2(work.candidate_site_blocks[l, candidate], _hermitian2(_factor_block(work, candidate, l, l, new)))
-    end
-    _refresh_sites!(work, position, N, candidate)
+    _refresh_sites!(candidate, position)
     return log_norm_change
 end
 
 # Apply the collected changes to the stored matrix: its lower triangle gets pending_x pending_y†, the same numbers that
 # _true_columns! adds before. Every block of columns is one product on the rows from its first column on. This is
 # about 60 % of the work of a rank-2k update (syr2k), which forms both this product and its adjoint. The entries above
-# the diagonal inside a block are written too and never read (_stored reads row >= column only).
-function _apply_pending!(work::ParticleHoleWork, rows)
-    r = work.n_pending
-    if r > 0
-        first_row, last_row = first(rows), last(rows)
-        width = max(2, 2 * cld(length(rows), 2 * FLUSH_COLUMN_BLOCKS))
-        for c0 in first_row:width:last_row
-            c1 = min(c0 + width - 1, last_row)
-            mul!(view(work.stored, c0:last_row, c0:c1), view(work.pending_x, c0:last_row, 1:r), _dagger(view(work.pending_y, c0:c1, 1:r)), 1.0, 1.0)
-        end
+# the diagonal inside a block are written too and never read (_true_columns! reads row >= column only).
+function _apply_pending!(work::SweepWork, rows)
+    pending = 1:work.n_pending
+    last_row = last(rows)
+    width = cld(length(rows), FLUSH_COLUMN_BLOCKS)
+    for c0 in first(rows):width:last_row
+        columns = c0:min(c0 + width - 1, last_row)
+        mul!(view(work.stored, c0:last_row, columns), view(work.pending_x, c0:last_row, pending), view(work.pending_y, columns, pending)', 1.0, 1.0)
     end
     work.n_pending = 0
 end
 
 # the candidate `spin` (0 = up, 1 = down) of the site at the position `position` is drawn: its changes become those of
 # the sweep
-function _draw_candidate!(work::ParticleHoleWork, start::ParticleHoleSweepStart, position, spin)
+function _draw_candidate!(work::SweepWork{B}, start::GutzwillerSweepStart, position, spin) where {B}
     N = length(start.sites)
     position == N && return
-    candidate = spin + 1
-    rows = 2position+1:2N
-    @inbounds for l in position+1:N
-        work.site_blocks[l] = work.candidate_site_blocks[l, candidate]
+    candidate = work.candidates[spin+1]
+    copyto!(work.blocks.site, position + 1, candidate.blocks.site, position + 1, N - position)
+    copyto!(work.blocks.tilt, position + 1, candidate.blocks.tilt, position + 1, N - position)
+    first_pair = start.first_pair[position+1]
+    copyto!(work.blocks.pair, first_pair, candidate.blocks.pair, first_pair, length(start.pairs) - first_pair + 1)
+    rows = _width(B)*position+1:size(work.stored, 1)
+    @inbounds for a in 1:candidate.n_rows, r in rows
+        work.pending_x[r, work.n_pending+a] = candidate.x[a, r]
+        work.pending_y[r, work.n_pending+a] = candidate.y[a, r]
     end
-    @inbounds for q in start.first_pair[position+1]:length(start.pairs)
-        work.pair_blocks[q] = work.candidate_pair_blocks[q, candidate]
-    end
-    @inbounds for a in 1:work.n_factors[candidate]
-        column = work.n_pending + a
-        for r in rows
-            work.pending_x[r, column] = work.factor_x[a, r, candidate]
-            work.pending_y[r, column] = work.factor_y[a, r, candidate]
-        end
-    end
-    work.n_pending += work.n_factors[candidate]
-    _apply_tilt!(work, candidate)
-    factors_per_candidate = _factors_per_candidate(start.tilt_update_sites)
-    work.n_pending + factors_per_candidate > max(PARTICLE_HOLE_PENDING_RANK, factors_per_candidate) && _apply_pending!(work, rows)
+    work.n_pending += candidate.n_rows
+    work.n_pending + _candidate_rank(start) > _pending_rank(start) && _apply_pending!(work, rows)
+    return
 end
 
 ###########################################################################################################
-# Proposal: Majorana picture
-
-#=
-    The proposal in the Majorana picture. It takes the same four steps as the particle-hole picture and works for
-    every GS: also for one that does not conserve Sz, and for one with complex parameters, because the matrix G = 2Γ
-    of the Majorana modes is real for every GS. The site at the position k of the sweep has the modes 4k-3, ..., 4k.
-
-    The three components of the isospin of a site have the matrices ISOSPIN_1, ISOSPIN_2, ISOSPIN_3 below: the mean of
-    the component α on the site l is the sum of ISOSPIN_α .* G[site l, site l], divided by 4. This picture measures
-    T = -τ: its tilt is exp(λ_l · T_l / 2) on every site, the same operator as exp(-λ_l · τ_l / 2).
-=#
-
-# ---- The GS in the Majorana picture: isospins, tilt, field and pairs ----
-
-# the matrices of the three components of T = -τ of a site in its four Majorana modes
-const ISOSPIN_1 = [0.0 1 0 0; -1 0 0 0; 0 0 0 1; 0 0 -1 0]
-const ISOSPIN_2 = [0.0 0 1 0; 0 0 0 -1; -1 0 0 0; 0 1 0 0]
-const ISOSPIN_3 = [0.0 0 0 1; 0 0 1 0; 0 -1 0 0; -1 0 0 0]
-# the matrix of -σ^z of the spin of a site, in the same convention
-const MINUS_SPIN_Z = [0.0 1 0 0; -1 0 0 0; 0 0 0 -1; 0 0 1 0]
-
-# the order of the six entries above the diagonal of the 4 × 4 block of a site, and the place of the entry (i, j) in it
-const SITE_ENTRIES = ((1, 2), (3, 4), (1, 3), (2, 4), (1, 4), (2, 3))
-const SITE_ENTRY_INDEX = [0 1 3 5; 0 0 6 4; 0 0 0 2; 0 0 0 0]
-
-# the mean of the three components of T = -τ on the site l
-function _majorana_isospin_mean(G, l)
-    o = 4l - 4
-    return ((G[o+1, o+2] + G[o+3, o+4]) / 2, (G[o+1, o+3] - G[o+2, o+4]) / 2, (G[o+1, o+4] + G[o+2, o+3]) / 2)
-end
-# Pfaffian of the block of the site l: the mean of the parity (-1)^n of the site
-_majorana_site_pfaffian(G, l) = (o = 4l - 4; G[o+1, o+2] * G[o+3, o+4] - G[o+1, o+3] * G[o+2, o+4] + G[o+1, o+4] * G[o+2, o+3])
-# probability that the site l holds exactly one parton
-_majorana_single_probability(G, l) = (1 - _majorana_site_pfaffian(G, l)) / 2
-
-# Covariance of the isospins of two different sites l and m, written into K[kl+α, km+β]: -tr(Aᵀ_α B A_β Bᵀ) / 8 with
-# the block B of G between the two sites, written out in the 2 × 2 minors of B.
-function _majorana_isospin_cross_covariance!(K, kl, km, G, l, m)
-    a, b = 4l - 4, 4m - 4
-    @inbounds begin
-        B11, B12, B13, B14 = G[a+1, b+1], G[a+1, b+2], G[a+1, b+3], G[a+1, b+4]
-        B21, B22, B23, B24 = G[a+2, b+1], G[a+2, b+2], G[a+2, b+3], G[a+2, b+4]
-        B31, B32, B33, B34 = G[a+3, b+1], G[a+3, b+2], G[a+3, b+3], G[a+3, b+4]
-        B41, B42, B43, B44 = G[a+4, b+1], G[a+4, b+2], G[a+4, b+3], G[a+4, b+4]
-        # the minors with the rows (i, j) and the columns (k, l)
-        m1212 = B11 * B22 - B12 * B21
-        m1234 = B13 * B24 - B14 * B23
-        m3412 = B31 * B42 - B32 * B41
-        m3434 = B33 * B44 - B34 * B43
-        m1213 = B11 * B23 - B13 * B21
-        m1224 = B12 * B24 - B14 * B22
-        m3413 = B31 * B43 - B33 * B41
-        m3424 = B32 * B44 - B34 * B42
-        m1214 = B11 * B24 - B14 * B21
-        m1223 = B12 * B23 - B13 * B22
-        m3414 = B31 * B44 - B34 * B41
-        m3423 = B32 * B43 - B33 * B42
-        m1312 = B11 * B32 - B12 * B31
-        m1334 = B13 * B34 - B14 * B33
-        m2412 = B21 * B42 - B22 * B41
-        m2434 = B23 * B44 - B24 * B43
-        m1313 = B11 * B33 - B13 * B31
-        m1324 = B12 * B34 - B14 * B32
-        m2413 = B21 * B43 - B23 * B41
-        m2424 = B22 * B44 - B24 * B42
-        m1314 = B11 * B34 - B14 * B31
-        m1323 = B12 * B33 - B13 * B32
-        m2414 = B21 * B44 - B24 * B41
-        m2423 = B22 * B43 - B23 * B42
-        m1412 = B11 * B42 - B12 * B41
-        m1434 = B13 * B44 - B14 * B43
-        m2312 = B21 * B32 - B22 * B31
-        m2334 = B23 * B34 - B24 * B33
-        m1413 = B11 * B43 - B13 * B41
-        m1424 = B12 * B44 - B14 * B42
-        m2313 = B21 * B33 - B23 * B31
-        m2324 = B22 * B34 - B24 * B32
-        m1414 = B11 * B44 - B14 * B41
-        m1423 = B12 * B43 - B13 * B42
-        m2314 = B21 * B34 - B24 * B31
-        m2323 = B22 * B33 - B23 * B32
-        s = -0.25
-        K[kl+1, km+1] = s * (m1212 + m1234 + m3412 + m3434)
-        K[kl+1, km+2] = s * (m1213 - m1224 + m3413 - m3424)
-        K[kl+1, km+3] = s * (m1214 + m1223 + m3414 + m3423)
-        K[kl+2, km+1] = s * (m1312 + m1334 - m2412 - m2434)
-        K[kl+2, km+2] = s * (m1313 - m1324 - m2413 + m2424)
-        K[kl+2, km+3] = s * (m1314 + m1323 - m2414 - m2423)
-        K[kl+3, km+1] = s * (m1412 + m1434 + m2312 + m2334)
-        K[kl+3, km+2] = s * (m1413 - m1424 + m2313 - m2324)
-        K[kl+3, km+3] = s * (m1414 + m1423 + m2314 + m2323)
-    end
-    return K
-end
-
-# Mean u and covariance K (lower triangle) of the isospins of the given sites: three entries per site. `regularization`
-# is added to the fluctuation of every site.
-function _majorana_isospin_statistics(G, sites; regularization=0.0)
-    n = length(sites)
-    u = zeros(3n)
-    K = zeros(3n, 3n)
-    for (i, l) in enumerate(sites)
-        ul = _majorana_isospin_mean(G, l)
-        empty_or_double = 1 - _majorana_single_probability(G, l)
-        for α in 1:3
-            u[3i-3+α] = ul[α]
-            for β in 1:3
-                K[3i-3+α, 3i-3+β] = (α == β) * (empty_or_double + regularization) - ul[α] * ul[β]
-            end
-        end
-        for j in 1:i-1
-            _majorana_isospin_cross_covariance!(K, 3i - 3, 3j - 3, G, l, sites[j])
-        end
-    end
-    return u, K
-end
-
-#=
-    The operators that give zero on the GS, as columns of a 4N × 2N matrix with orthonormal columns: the column
-    (a, b) stands for the operator Σ_m (a[m] f_m + b[m] f†_m). They fix the GS, and the direct sampling starts
-    from them.
-=#
-
-# A Slater determinant has no parton in an empty orbital χ and no room for another one in a filled orbital φ:
-# Σ_m conj(χ[m]) f_m and Σ_m φ[m] f†_m give zero. The orbitals need not be orthonormal.
-function _annihilators(parent::SlaterParent)
-    N = size(parent.occupied_orbitals, 2)
-    basis = svd(parent.occupied_orbitals; full=true).U # the first N columns span the filled orbitals
-    filled, empty = basis[:, 1:N], basis[:, N+1:end]
-    return [conj(empty) zero(filled); zero(empty) filled]
-end
-
-# The GS with pairing has no quasiparticle: the adjoint Σ_m (conj(u[m]) f_m + conj(v[m]) f†_m) of every operator
-# that creates one gives zero.
-_annihilators(parent::PairedParent) = conj(parent.quasiparticles)
+# Proposal: the message to the PEPS (step 5)
 
 """
-    _covariance_matrix(annihilators)
+    GutzwillerMessage(cache::GutzwillerSamplingCache, sites)
 
-The covariance matrix in the Majorana basis of the Gaussian state on which the operators `annihilators` give zero
-(columns `(a, b)` for `Σ_m (a[m] f_m + b[m] f†_m)`, orthonormal).
-
-The mode `m` has the two Majorana modes `γ_{2m-1} = f_m + f†_m` and `γ_{2m} = -i (f_m - f†_m)`, and
-`Γ[j, k] = -(i/2) ⟨γ_j γ_k⟩` for `j ≠ k`. This matrix is real and antisymmetric, and `Γ[2m-1, 2m] = 1/2 - ⟨n_m⟩`.
-With `Ψ = (f_1, ..., f†_1, ...)` and the matrix `R` of the operators, `⟨Ψ Ψ†⟩ = conj(R R†)`. So with the rows
-`q_j` of the Majorana modes in the basis of these operators, `⟨γ_j γ_k⟩ = q_j · conj(q_k)`.
+The spins that are not drawn yet as the GS sees them, in the row that is drawn and in the next one: a chain in which the
+spins of a column of the lattice depend only on those of the columns next to it (see [`column_links`](@ref)). `sites[j]`
+are the positions in the sweep of the one or two sites of the column `j`. The values of a column are numbered from 1, with
+the first site as the fast one: (0), (1) or (0, 0), (1, 0), (0, 1), (1, 1). In the last row, with one site per column, the
+number of up spins is known if the state has a fixed one. The value `1 + s + 2m` then also counts the up spins `m` of the
+columns up to this one.
 """
-function _covariance_matrix(annihilators::AbstractMatrix{<:Number})
-    n_modes = size(annihilators, 2)
-    majorana_rows = Matrix{ComplexF64}(undef, 2n_modes, n_modes)
-    for m in 1:n_modes
-        f, f_dagger = view(annihilators, m, :), view(annihilators, n_modes + m, :)
-        majorana_rows[2m-1, :] .= conj.(f) .+ conj.(f_dagger)
-        majorana_rows[2m, :] .= im .* (conj.(f_dagger) .- conj.(f))
-    end
-    covariance_matrix = imag.(majorana_rows * adjoint(majorana_rows)) ./ 2
-    return (covariance_matrix .- transpose(covariance_matrix)) ./ 2 # exactly antisymmetric
+struct GutzwillerMessage{C<:GutzwillerSamplingCache,B<:SiteBlock}
+    cache::C                               # the sweep
+    sites::Vector{Vector{Int}}
+    counts::Union{Nothing,UnitRange{Int}}  # last row with a fixed number of up spins: the values of m, 0 to the up spins of this row
+    blocks::Vector{Matrix{B}}              # work space of `_spin_probabilities!`
+    probabilities::Vector{Vector{Float64}}
 end
-
-# The GS in the Majorana picture, as the build of the start data hands it from step to step: the matrix G = 2Γ with
-# the covariance matrix Γ of the GS. The sites are in their natural order.
-_gaussian_state_data(parent::Union{SlaterParent,PairedParent}) = 2 .* _covariance_matrix(_annihilators(parent))
-
-# The GS after the operator exp(X_l / 2) on every site, where X_l has the 4 × 4 matrix r_l A_l with A_l² = -1. The
-# matrix `sine` holds the blocks sinh(r_l / 2) A_l and `cosine` the values cosh(r_l / 2) of the four modes of every
-# site. Returns the new G and the log of the factor by which the norm of the state changes.
-function _majorana_gaussian_operator(G, sine, cosine)
-    denominator = lu!(Diagonal(cosine) .- sine * G)
-    new = (sine .+ Diagonal(cosine) * G) / denominator
-    return (new .- new') ./ 2, logabsdet(denominator)[1] / 2
-end
-
-# the tilt exp(λ_l · T_l / 2) of every site, λ = (λ_1x, λ_1y, λ_1z, λ_2x, ...)
-function _majorana_tilt(G, λ)
-    d = size(G, 1)
-    sine = zeros(d, d)
-    cosine = ones(d)
-    for l in 1:d÷4
-        v = (λ[3l-2], λ[3l-1], λ[3l])
-        r = sqrt(sum(abs2, v))
-        r == 0 && continue
-        cosine[4l-3:4l] .= cosh(r / 2)
-        sine[4l-3:4l, 4l-3:4l] .= (sinh(r / 2) / r) .* (v[1] .* ISOSPIN_1 .+ v[2] .* ISOSPIN_2 .+ v[3] .* ISOSPIN_3)
-    end
-    return _majorana_gaussian_operator(G, sine, cosine)
-end
-
-# The GS with a field (step 4): |GS⟩ -> ∏_l exp(h_l σ^z_l / 2) |GS⟩ with the Pauli matrix σ^z_l of the spin of the
-# site l. `h[l]` is the field of the site l.
-function _with_field(::MajoranaPicture, G, h)
-    d = size(G, 1)
-    sine = zeros(d, d)
-    cosine = ones(d)
-    for l in 1:d÷4
-        h[l] == 0 && continue
-        cosine[4l-3:4l] .= cosh(h[l] / 2)
-        sine[4l-3:4l, 4l-3:4l] .= sinh(-h[l] / 2) .* MINUS_SPIN_Z
-    end
-    return _majorana_gaussian_operator(G, sine, cosine)[1]
-end
-
-# The GS after one step of the tilt (see tilt_gaussian_state). The loop there hands in λ = K⁻¹ u, with the mean u and
-# the covariance K of the isospins as this picture measures them. This picture measures T = -τ, and its tilt is
-# exp(λ_l · T_l / 2) on every site (see _majorana_tilt): the step that lowers the means is then -λ.
-_with_tilt(::MajoranaPicture, G, λ) = _majorana_tilt(G, -λ)[1]
-
-# Mean u and covariance K of the isospins of all sites of the GS with the matrix G: three entries per site. Only the
-# lower triangle of K is filled.
-function _isospin_statistics(::MajoranaPicture, G)
-    u, K = _majorana_isospin_statistics(G, 1:size(G, 1)÷4)
-    return u, Symmetric(K, :L)
-end
-
-# the largest mean isospin of a site of the GS with the matrix G
-_largest_isospin(::MajoranaPicture, G) = maximum(maximum(abs, _majorana_isospin_mean(G, l)) for l in 1:size(G, 1)÷4)
-
-# the matrix G of the GS with the sites in the order `sites` in which they are drawn
-function _sweep_matrix(::MajoranaPicture, G, sites)
-    modes = [4site - 4 + i for site in sites for i in 1:4]
-    return G[modes, modes]
-end
-
-# The strength of the correlation between every two sites, for the choice of the pairs of the factor F_k (see
-# _strongest_pairs). In the Majorana picture it is the sum of the squares of the entries of G between the two sites.
-# For a GS that conserves Sz it is 8 times the strength of the particle-hole picture, so both pictures pick the same
-# pairs.
-function _pair_strengths(::MajoranaPicture, G)
-    N = size(G, 1) ÷ 4
-    return [sum(abs2, view(G, 4l-3:4l, 4m-3:4m)) for l in 1:N, m in 1:N]
-end
-
-# the number of up spins of every configuration: `Nup` of the state, or UP_SPINS_NOT_FIXED if the state fixes none
-_up_spins(::Union{SlaterParent,PairedParent}, Nup) = something(Nup, UP_SPINS_NOT_FIXED)
-
-# The covariance matrix Γ in the Majorana basis from which the samples are drawn without a field: that of the GS after
-# the tilt of step 1 (or without it), with the sites in their natural order. A GS in the particle-hole picture draws
-# from its correlation matrix and has none.
-function _tilted_covariance_matrix(parent::Union{SlaterParent,PairedParent}, tilt::Bool)
-    G = _gaussian_state_data(parent)
-    tilt && (G = _tilted(MajoranaPicture(), G))
-    return G ./ 2
-end
-_tilted_covariance_matrix(::ParticleHoleParent, ::Bool) = zeros(0, 0)
-
-# Pfaffian of an antisymmetric matrix, by elimination with pivoting. The matrix is overwritten. Written out because
-# the matrix is 8 × 8 and it is called once per pair and candidate, without allocation.
-function _pfaffian!(A)
-    n = size(A, 1)
-    result = 1.0
-    @inbounds for k in 1:2:n-1
-        j = k + 1
-        best = abs(A[k, k+1])
-        for jj in k+2:n
-            abs(A[k, jj]) > best && (best = abs(A[k, jj]); j = jj)
-        end
-        best == 0 && return 0.0
-        if j != k + 1
-            for r in 1:n
-                A[r, k+1], A[r, j] = A[r, j], A[r, k+1]
-            end
-            for c in 1:n
-                A[k+1, c], A[j, c] = A[j, c], A[k+1, c]
-            end
-            result = -result
-        end
-        a = A[k, k+1]
-        result *= a
-        for c in k+2:n, r in k+2:n
-            A[r, c] += (A[k+1, r] * A[k, c] - A[k, r] * A[k+1, c]) / a
-        end
-    end
-    return result
-end
-
-# ---- One sweep in the Majorana picture ----
-
-"""
-    MajoranaCandidate
-
-What a candidate (spin up or down on the next site) adds to the matrix of the sites after it, as views into the
-[`MajoranaWork`](@ref): the matrix changes by `site_xᵀ site_y - leftᵀ solved`, plus the rows `patch` on the modes of
-the sites of the tilt update. Without a tilt update the last four fields are empty.
-
-# Fields
-- `site_x::Matrix{Float64}`, `site_y::Matrix{Float64}`: 4 rows each, from the drawn site.
-- `left::TL`, `solved::TL`: The rows of the tilt update.
-- `row_of_mode::TR`: For every mode the row of `patch` that belongs to it, `0` for a mode without a tilt update.
-- `patch::TL`: The rows that the tilt update adds on the modes of its sites.
-
-"""
-struct MajoranaCandidate{TL<:AbstractMatrix{Float64},TR<:AbstractVector{Int}}
-    # 4 rows each: the drawn site
-    site_x::Matrix{Float64}
-    site_y::Matrix{Float64}
-    # the tilt update changes the matrix by -leftᵀ solved, plus the rows `patch` on the sites of the update
-    left::TL
-    solved::TL
-    row_of_mode::TR
-    patch::TL
+function GutzwillerMessage(cache::GutzwillerSamplingCache, sites)
+    n = length(first(sites))
+    counts = n == 1 && cache.start.up_spins != UP_SPINS_NOT_FIXED ? (0:cache.start.up_spins-cache.up_spins_drawn) : nothing
+    blocks = [similar(cache.work.blocks.site, 2n, 2n) for _ in 1:2n]
+    return GutzwillerMessage(cache, sites, counts, blocks, [zeros(2^a) for a in 0:2n])
 end
 
 """
-    MajoranaWork(start::MajoranaSweepStart)
+    column_links(message::GutzwillerMessage, j)
 
-The work space of one sweep in the Majorana picture: everything that the sweep writes.
-
-The matrix of the sites not drawn yet is `G + pending_xᵀ pending_y` with rows that wait to be added (as in the
-particle-hole picture, every drawn site and every tilt update changes it by a matrix of low rank). The rows are added
-to `G` when their number reaches `MAJORANA_PENDING_RANK` (`_apply_pending!`). A candidate (spin up or down on the next
-site) adds its own few rows, which are kept until the spin is fixed.
-
-# Fields
-- `G::Matrix{Float64}`: The matrix `G = 2Γ` without the rows that wait.
-- `pending_x::Matrix{Float64}`, `pending_y::Matrix{Float64}`, `n_pending::Int`: The rows that wait, and their number.
-- `site_rows::Matrix{Float64}`: The 4 rows of the site that is drawn.
-- `tilt_rows::Matrix{Float64}`: The rows of the sites of the tilt update.
-- `site_x`, `site_y`, `solved`, `patch`, `left`, `row_of_mode`: For each of the two candidates what it adds to the matrix, see [`MajoranaCandidate`](@ref).
-- `tilt_modes::Vector{Vector{Int}}`, `has_tilt::Vector{Bool}`: For each candidate the modes of the sites of its tilt update, and whether it has one.
-- `site_blocks::Matrix{Float64}`: The six entries above the diagonal of the block of every site not drawn yet.
-- `candidate_site_blocks::Matrix{Float64}`: The same with the change of one candidate, kept for the pairs of `F_k`.
-- `pair_blocks::Matrix{Float64}`: The 16 entries of the block between the two sites of every pair.
-- `pfaffian::Vector{Float64}`, `log_single::Vector{Float64}`: For every site not drawn yet the Pfaffian of its block and the log of the probability of one parton, for the candidate that is evaluated.
-- `block::Matrix{Float64}`: The 8 × 8 block of a pair of sites.
-- `no_tilt::MajoranaCandidate`: The empty parts of a candidate without a tilt update.
-
+`links[a, b]` is the probability that the sites of the columns `j` and `j+1` hold one parton each with the spins of the
+values `a` and `b`, in the GS with the spins drawn so far, and `alone[a]` the same for the column `j` alone. Before the first
+and after the last column there is one value. The GS contains the field of step 4, which the PEPS has already:
+`peps_links` are the links without the field of the first site of the column `j+1`. That of the second one is taken out in
+the layer below the row (see `get_column`).
 """
-mutable struct MajoranaWork
-    G::Matrix{Float64}
-    # the rows that wait: the matrix is G + pending_x[1:n_pending, :]ᵀ pending_y[1:n_pending, :]
-    pending_x::Matrix{Float64}
-    pending_y::Matrix{Float64}
-    n_pending::Int
-    site_rows::Matrix{Float64}                          # the 4 rows of the site that is drawn
-    tilt_rows::Matrix{Float64}                          # the rows of the sites of the tilt update
-    # per candidate, see MajoranaCandidate
-    site_x::Vector{Matrix{Float64}}
-    site_y::Vector{Matrix{Float64}}
-    solved::Vector{Matrix{Float64}}
-    patch::Vector{Matrix{Float64}}
-    left::Vector{Matrix{Float64}}
-    row_of_mode::Vector{Vector{Int}}
-    tilt_modes::Vector{Vector{Int}}
-    has_tilt::Vector{Bool}
-    site_blocks::Matrix{Float64}                        # the six entries of the block of every site not drawn yet
-    candidate_site_blocks::Matrix{Float64}              # the same with the change of one candidate, kept for the pairs of F_k
-    pair_blocks::Matrix{Float64}                        # the 16 entries of the block between the sites of every pair
-    pfaffian::Vector{Float64}
-    log_single::Vector{Float64}
-    block::Matrix{Float64}
-    no_tilt::MajoranaCandidate{Matrix{Float64},Vector{Int}}
+function column_links(message::GutzwillerMessage, j)
+    (; cache, sites, counts, probabilities) = message
+    this, next = j > 0 ? sites[j] : Int[], j < length(sites) ? sites[j+1] : Int[]
+    _spin_probabilities!(message, [this; next])
+    # The floor keeps links ./ alone finite: a value can have the probability 0, for example if all up spins are drawn already.
+    # `max.` also makes new arrays: the next call writes into `probabilities` again
+    alone = max.(probabilities[length(this)+1], PROBABILITY_FLOOR)
+    links = both = max.(reshape(probabilities[length(this)+length(next)+1], length(alone), :), PROBABILITY_FLOOR)
+    if !isnothing(counts)
+        # from a to b the count m grows by one if the spin of b is up. It starts with 0 and ends with the up spins of this row
+        from, to = j > 0 ? counts : 0:0, isempty(next) ? (last(counts):last(counts)) : counts
+        links = [both[a, b] * (m_b - m_a == (!isempty(next) && b == 1)) for a in axes(both, 1), m_a in from, b in axes(both, 2), m_b in to]
+        links, alone = reshape(links, length(alone) * length(from), :), repeat(alone, length(from))
+    end
+    isempty(next) && return (; links, peps_links=links, alone)
+    # the first site is the fast one: for b = 1, 2, 3, ... its spin is up, down, up, ...
+    factors = repeat([without_field(cache.start.field[first(next)])...]', 1, size(links, 2) ÷ 2)
+    return (; links, peps_links=links .* factors, alone)
 end
-function MajoranaWork(start::MajoranaSweepStart)
-    N = length(start.sites)
-    n_modes = 4N
-    n_tilt_modes = 4max(start.tilt_update_sites, 1)
-    rank = max(MAJORANA_PENDING_RANK, 2(4 + n_tilt_modes))
-    per_candidate(rows) = [zeros(rows, n_modes), zeros(rows, n_modes)]
-    return MajoranaWork(zeros(n_modes, n_modes), zeros(rank, n_modes), zeros(rank, n_modes), 0, zeros(4, n_modes), zeros(n_tilt_modes, n_modes),
-        per_candidate(4), per_candidate(4), per_candidate(n_tilt_modes), per_candidate(n_tilt_modes), per_candidate(n_tilt_modes),
-        [zeros(Int, n_modes), zeros(Int, n_modes)], [Int[], Int[]], [false, false],
-        zeros(6, N), zeros(6, N), zeros(16, length(start.pairs)), zeros(N), zeros(N), zeros(8, 8),
-        MajoranaCandidate(zeros(4, 0), zeros(4, 0), zeros(0, n_modes), zeros(0, n_modes), Int[], zeros(0, 0)))
+# exp(-h σ) for spin up and down: it takes the field h of a site out of the weights of its spins
+without_field(h) = (exp(-h), exp(h))
+
+# the block of the matrix X of the sweep, with the tilts, between two undrawn sites: rows of the site l, columns of the site m
+function _true_block(work::SweepWork{B}, l, m) where {B}
+    l == m && return _true_site_block(work.blocks, l)
+    b = _width(B)
+    block = _block(B) do i, j
+        row, column = b * (l - 1) + i, b * (m - 1) + j
+        x = @inbounds row > column ? work.stored[row, column] : _mirrored(B, work.stored[column, row]) # only the lower triangle is stored
+        @inbounds for a in 1:work.n_pending
+            x += work.pending_x[row, a] * conj(work.pending_y[column, a])
+        end
+        return x
+    end
+    return _sandwich(work.blocks.tilt[l][1], block, work.blocks.tilt[m][1])
 end
 
-# the sweep of every GS that does not conserve Sz
-const MajoranaSamplingCache = GutzwillerSamplingCache{MajoranaPicture,Float64,MajoranaWork}
-_work_space(start::MajoranaSweepStart) = MajoranaWork(start)
-
-# the entry (a, b) of the matrix of the sweep: G plus the rows that wait
-@inline function _entry(work::MajoranaWork, a, b)
-    s = work.G[a, b]
-    @inbounds for x in 1:work.n_pending
-        s += work.pending_x[x, a] * work.pending_y[x, b]
+# The probabilities of the spins of a few undrawn sites, one site after the other. probabilities[a+1][value]: the first a sites hold one
+# parton each with the spins of `value` (the first site is the fast one). blocks[a]: the blocks between the sites a, a+1, ..., with the
+# spins of the sites before fixed.
+function _spin_probabilities!(message::GutzwillerMessage, sites)
+    (; cache, blocks, probabilities) = message
+    foreach(p -> fill!(p, 0.0), probabilities)
+    for a in eachindex(sites), b in 1:a
+        blocks[1][a, b] = _true_block(cache.work, sites[a], sites[b])
     end
-    return s
+    _fix_spins!(message, length(sites), 1, 1, 1.0)
 end
-# the rows `rows` of the matrix over the columns `cols`
-function _rows!(out, work::MajoranaWork, rows, cols)
-    @inbounds for (j, c) in enumerate(cols), (i, a) in enumerate(rows)
-        out[i, j] = work.G[a, c]
-    end
-    if work.n_pending > 0
-        pending_x = rows isa AbstractRange ? view(work.pending_x, 1:work.n_pending, rows) : work.pending_x[1:work.n_pending, rows]   # BLAS needs a strided matrix
-        mul!(out, transpose(pending_x), view(work.pending_y, 1:work.n_pending, cols), 1.0, 1.0)
-    end
-    return out
-end
-# add the rows that wait to G, from the mode `from` on, and make G exactly antisymmetric again
-function _apply_pending!(work::MajoranaWork, from)
-    work.n_pending == 0 && return
-    n = size(work.G, 1)
-    mul!(view(work.G, from:n, from:n), transpose(view(work.pending_x, 1:work.n_pending, from:n)), view(work.pending_y, 1:work.n_pending, from:n), 1.0, 1.0)
-    @inbounds for c in from:n
-        work.G[c, c] = 0.0
-        for a in c+1:n
-            v = (work.G[a, c] - work.G[c, a]) / 2
-            work.G[a, c] = v
-            work.G[c, a] = -v
+# Fixes the spins of the sites a, ..., n in all ways. `value`: the spins of the sites before, `probability`: their probability
+function _fix_spins!(message::GutzwillerMessage, n, a, value, probability)
+    (; blocks, probabilities) = message
+    probabilities[a][value] = probability
+    a > n && return
+    for spin in 0:1
+        conditional, Z = _fixed_spin(blocks[a][a, a], spin)
+        conditional > PROBABILITY_FLOOR || continue
+        for l in a+1:n, m in a+1:l
+            blocks[a+1][l, m] = blocks[a][l, m] .+ _sandwich(blocks[a][l, a], Z, blocks[a][m, a])
         end
+        _fix_spins!(message, n, a + 1, value + spin * 2^(a - 1), probability * conditional)
     end
-    work.n_pending = 0
-end
-# the rows `x` (with the sign `sign`) and `y` on the columns `cols` join the rows that wait
-function _append!(work::MajoranaWork, x, y, cols, sign)
-    n_rows = size(x, 1)
-    n_pending = work.n_pending
-    @inbounds for (j, c) in enumerate(cols), i in 1:n_rows
-        work.pending_x[n_pending+i, c] = sign * x[i, j]
-        work.pending_y[n_pending+i, c] = y[i, j]
-    end
-    work.n_pending = n_pending + n_rows
-end
-
-# what the candidate adds to the entry (a, b) of the matrix of the sites after it (modes counted from the first of them)
-@inline function _change(candidate::MajoranaCandidate, a, b)
-    x = candidate.site_x
-    y = candidate.site_y
-    @inbounds v = x[1, a] * y[1, b] + x[2, a] * y[2, b] + x[3, a] * y[3, b] + x[4, a] * y[4, b]
-    left = candidate.left
-    solved = candidate.solved
-    @inbounds for i in axes(left, 1)
-        v -= left[i, a] * solved[i, b]
-    end
-    if !isempty(candidate.row_of_mode)
-        @inbounds i = candidate.row_of_mode[a]
-        i > 0 && (v += candidate.patch[i, b])
-    end
-    return v
-end
-
-# The log of the factor F_k of a candidate, from the single sites and the pairs after the position. The sites after it
-# are counted from it here (the l-th site after the position is the site l); the column of a pair in `pair_blocks` is
-# its place in the list of all pairs. The six entries of every site with the change of the candidate are kept in
-# `candidate_site_blocks`: the pairs read them from there and compute only the block between their two sites.
-function _log_pair_factor!(work::MajoranaWork, candidate::MajoranaCandidate, start::MajoranaSweepStart, position)
-    sites_left = length(start.sites) - position
-    pfaffian = work.pfaffian
-    log_single = work.log_single
-    site_blocks = work.site_blocks
-    candidate_site_blocks = work.candidate_site_blocks
-    result = 0.0
-    @inbounds for l in 1:sites_left
-        o = 4l - 4
-        e = ntuple(i -> site_blocks[i, l] + _change(candidate, o + SITE_ENTRIES[i][1], o + SITE_ENTRIES[i][2]), 6)
-        for i in 1:6
-            candidate_site_blocks[i, l] = e[i]
-        end
-        pfaffian[l] = e[1] * e[2] - e[3] * e[4] + e[5] * e[6]
-        log_single[l] = log(max((1 - pfaffian[l]) / 2, WEIGHT_FLOOR))
-        result += log_single[l]
-    end
-    block = work.block
-    @inbounds for q in start.first_pair[position+1]:length(start.pairs)
-        l, m = start.pairs[q] .- position
-        ol, om = 4l - 4, 4m - 4
-        for i in 1:4, j in i+1:4
-            v = candidate_site_blocks[SITE_ENTRY_INDEX[i, j], l]
-            block[i, j] = v
-            block[j, i] = -v
-            v = candidate_site_blocks[SITE_ENTRY_INDEX[i, j], m]
-            block[4+i, 4+j] = v
-            block[4+j, 4+i] = -v
-        end
-        for i in 1:4
-            block[i, i] = 0.0
-            block[4+i, 4+i] = 0.0
-        end
-        for i in 1:4, j in 1:4
-            v = work.pair_blocks[4(j-1)+i, q] + _change(candidate, ol + i, om + j)
-            block[i, 4+j] = v
-            block[4+j, i] = -v
-        end
-        both_single = (1 - pfaffian[l] - pfaffian[m] + _pfaffian!(block)) / 4
-        result += log(max(both_single, WEIGHT_FLOOR)) - log_single[l] - log_single[m]
-    end
-    return result
-end
-
-# back to the beginning of the sweep
-function _reset!(work::MajoranaWork, start::MajoranaSweepStart)
-    copyto!(work.G, start.matrix)
-    work.n_pending = 0
-    return work
-end
-
-# Before the candidates of the site at the position `position`: its rows, and the blocks of the sites and of the pairs
-# after it. The two candidates share them.
-function _prepare_site!(work::MajoranaWork, start::MajoranaSweepStart, position)
-    N = length(start.sites)
-    sites_left = N - position
-    _rows!(view(work.site_rows, :, 1:4(sites_left+1)), work, 4position-3:4position, 4position-3:4N)
-    @inbounds for l in 1:sites_left, i in 1:6
-        o = 4position + 4l - 4
-        work.site_blocks[i, l] = _entry(work, o + SITE_ENTRIES[i][1], o + SITE_ENTRIES[i][2])
-    end
-    pairs = start.pairs
-    @inbounds for q in start.first_pair[position+1]:length(pairs)
-        l, m = pairs[q]
-        for j in 1:4, i in 1:4
-            work.pair_blocks[4(j-1)+i, q] = _entry(work, 4l - 4 + i, 4m - 4 + j)
-        end
-    end
-    return
-end
-
-# The candidate `spin` (0 = up, 1 = down) for the site at the position `position`. Returns nothing if its probability
-# is below PROBABILITY_FLOOR, else the log of its probability, the log of the change of the norm by the tilt update,
-# and the log of F_k (0 without the factor).
-function _evaluate_candidate!(work::MajoranaWork, start::MajoranaSweepStart, position, spin)
-    N = length(start.sites)
-    sites_left = N - position
-    d = 4sites_left
-    candidate = spin + 1
-    rows = work.site_rows
-    s = spin == 0 ? -1.0 : 1.0
-    # the block of the site with the measurement of this spin, and its Pfaffian
-    k12 = rows[1, 2] + s
-    k13 = rows[1, 3]
-    k14 = rows[1, 4]
-    k23 = rows[2, 3]
-    k24 = rows[2, 4]
-    k34 = rows[3, 4] - s
-    pfaffian = k12 * k34 - k13 * k24 + k14 * k23
-    probability = -pfaffian / 4
-    probability > PROBABILITY_FLOOR || return nothing
-    work.has_tilt[candidate] = false
-    sites_left == 0 && return log(probability), 0.0, 0.0
-    x = view(work.site_x[candidate], :, 1:d)
-    y = view(work.site_y[candidate], :, 1:d)
-    @inbounds for c in 1:d
-        g1, g2, g3, g4 = rows[1, c+4], rows[2, c+4], rows[3, c+4], rows[4, c+4]
-        x[1, c] = g1
-        x[2, c] = g2
-        x[3, c] = g3
-        x[4, c] = g4
-        y[1, c] = (-k34 * g2 + k24 * g3 - k23 * g4) / pfaffian
-        y[2, c] = (k34 * g1 - k14 * g3 + k13 * g4) / pfaffian
-        y[3, c] = (-k24 * g1 + k14 * g2 - k12 * g4) / pfaffian
-        y[4, c] = (k23 * g1 - k13 * g2 + k12 * g3) / pfaffian
-    end
-    drawn(a, b) = x[1, a] * y[1, b] + x[2, a] * y[2, b] + x[3, a] * y[3, b] + x[4, a] * y[4, b]
-    log_norm_change = 0.0
-    if start.tilt_update_sites > 0
-        # the sites with the largest isospin after the site is drawn
-        squared_isospin = zeros(sites_left)
-        @inbounds for l in 1:sites_left
-            o = 4l - 4
-            e = ntuple(i -> work.site_blocks[i, l] + drawn(o + SITE_ENTRIES[i][1], o + SITE_ENTRIES[i][2]), 6)
-            squared_isospin[l] = ((e[1] + e[2]) / 2)^2 + ((e[3] - e[4]) / 2)^2 + ((e[5] + e[6]) / 2)^2
-        end
-        n = min(start.tilt_update_sites, sites_left)
-        sites = zeros(Int, n)
-        _select_largest!(sites, squared_isospin, 1:sites_left, n)
-        m = 4n
-        modes = [4l - 4 + i for l in sites for i in 1:4]
-        tilt_rows = view(work.tilt_rows, 1:m, 1:d)
-        _rows!(tilt_rows, work, modes .+ 4position, 4position+1:4N)
-        mul!(tilt_rows, transpose(work.site_x[candidate][:, modes]), y, 1.0, 1.0)
-        own = zeros(m, m)
-        for i in 1:m, j in 1:m
-            own[i, j] = (tilt_rows[i, modes[j]] - tilt_rows[j, modes[i]]) / 2
-        end
-        # one Newton step for the tilt of these sites
-        u, K = _majorana_isospin_statistics(own, 1:n; regularization=ISOSPIN_COVARIANCE_SHIFT)
-        F = cholesky!(Symmetric(K, :L); check=false)
-        if issuccess(F)
-            λ = -(F \ u)
-            λ .*= min(1.0, TILT_UPDATE_LARGEST_STEP / max(maximum(abs, λ), WEIGHT_FLOOR))
-            cosine = ones(m)
-            sine = zeros(m, m)
-            for i in 1:n
-                v = (λ[3i-2], λ[3i-1], λ[3i])
-                r = sqrt(sum(abs2, v))
-                r == 0 && continue
-                cosine[4i-3:4i] .= cosh(r / 2)
-                sine[4i-3:4i, 4i-3:4i] .= (sinh(r / 2) / r) .* (v[1] .* ISOSPIN_1 .+ v[2] .* ISOSPIN_2 .+ v[3] .* ISOSPIN_3)
-            end
-            # the tilted matrix is g + E patch - leftᵀ solved, with the rows E of the sites of the update
-            solved = view(work.solved[candidate], 1:m, 1:d)
-            patch = view(work.patch[candidate], 1:m, 1:d)
-            left = view(work.left[candidate], 1:m, 1:d)
-            mul!(solved, sine, tilt_rows, -1.0, 0.0)
-            @inbounds for c in 1:d, i in 1:m
-                patch[i, c] = (cosine[i] - 1) * tilt_rows[i, c]
-                left[i, c] = -tilt_rows[i, c]
-            end
-            for (i, mode) in enumerate(modes)
-                solved[i, mode] += cosine[i] - 1
-                for (j, other) in enumerate(modes)
-                    patch[i, other] += sine[i, j]
-                end
-            end
-            factorization = lu(solved[:, modes] + I)
-            ldiv!(factorization, solved)
-            for i in 1:m, j in 1:m
-                left[j, modes[i]] += patch[i, modes[j]]
-            end
-            row_of_mode = view(work.row_of_mode[candidate], 1:d)
-            fill!(row_of_mode, 0)
-            for (i, mode) in enumerate(modes)
-                row_of_mode[mode] = i
-            end
-            work.tilt_modes[candidate] = modes
-            work.has_tilt[candidate] = true
-            log_norm_change = logabsdet(factorization)[1] / 2
-        end
-    end
-    start.partners_per_site > 0 || return log(probability), log_norm_change, 0.0
-    return log(probability), log_norm_change, _log_pair_factor!(work, _candidate(work, candidate, d), start, position)
-end
-
-# what the candidate adds to the matrix, as views into the work space
-function _candidate(work::MajoranaWork, candidate, d)
-    work.has_tilt[candidate] || return MajoranaCandidate(work.site_x[candidate], work.site_y[candidate], work.no_tilt.left, work.no_tilt.solved, work.no_tilt.row_of_mode, work.no_tilt.patch)
-    m = length(work.tilt_modes[candidate])
-    return MajoranaCandidate(work.site_x[candidate], work.site_y[candidate], view(work.left[candidate], 1:m, 1:d), view(work.solved[candidate], 1:m, 1:d),
-        view(work.row_of_mode[candidate], 1:d), view(work.patch[candidate], 1:m, 1:d))
-end
-
-# the candidate `spin` of the site at the position `position` is drawn: its rows become those of the sweep
-function _draw_candidate!(work::MajoranaWork, start::MajoranaSweepStart, position, spin)
-    N = length(start.sites)
-    position == N && return
-    candidate = spin + 1
-    d = 4(N - position)
-    cols = 4position+1:4N
-    modes = work.has_tilt[candidate] ? work.tilt_modes[candidate] : Int[]
-    m = length(modes)
-    work.n_pending + 4 + m > size(work.pending_x, 1) && _apply_pending!(work, 4position + 1)
-    _append!(work, view(work.site_x[candidate], :, 1:d), view(work.site_y[candidate], :, 1:d), cols, 1.0)
-    if work.has_tilt[candidate]
-        # the rows `patch` go into G itself; only -leftᵀ solved waits
-        patch = work.patch[candidate]
-        @inbounds for c in 1:d, (i, mode) in enumerate(modes)
-            work.G[4position+mode, 4position+c] += patch[i, c]
-        end
-        _append!(work, view(work.left[candidate], 1:m, 1:d), view(work.solved[candidate], 1:m, 1:d), cols, -1.0)
-    end
-    return
 end
 
 ###########################################################################################################
