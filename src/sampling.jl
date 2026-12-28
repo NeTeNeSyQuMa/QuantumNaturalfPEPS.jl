@@ -290,7 +290,7 @@ function sample_ρr(
         end
         for i in 1:k
             occ_dict[current_site_key] = i-1
-            p_trial[i] = get_prob(trial_state, occ_dict) # joint probability
+            p_trial[i] = get_prob(trial_state, occ_dict) # P(spins drawn so far and this one). `sample_p` normalizes, which gives the conditional probability. Used for IdentityState (always 1) and for trial states without a fast sampling method, e.g. several flavours per site
         end
     end
     
@@ -300,6 +300,9 @@ function sample_ρr(
         # excludes: the amplitude would be zero, and the contractions that follow are not defined
         alone = p_trial .* (p .> max(PROBABILITY_FLOOR, 100eps(T)) * maximum(p))
         sum(alone) > 0 && (p_final .= (1 - trial_part) .* p_final ./ sum(p_final) .+ trial_part .* alone ./ sum(alone))
+        # A dead end: the spins drawn so far cannot be completed to a configuration with an amplitude. If Sz is not conserved, the
+        # sweep can notice this only at the last site, because its weights do not know the fixed number of up spins in advance
+        iszero(p_final) && return nothing
     end
 
     i = sample_p(p_final, normalize=true)
@@ -464,7 +467,14 @@ function get_sample(peps::AbstractPEPS; mode::Symbol=:full, alg="densitymatrix",
     ρ_r = ITensor()
     trial_sampling_cache = _direct_sampling_cache(trial_state, _sampling_order(peps))
     if trial_sampling_cache isa GutzwillerSamplingCache && peps.double_layer_envs isa OpenDoubleLayer
-        return get_sample_with_message(peps, trial_sampling_cache; mode, alg, timer, trial_state, shared_rows)
+        # A sweep can end where neither spin has a weight (see `sample_ρr`). It is then drawn again. The expectation values stay the
+        # same: the amplitude is zero there, and the probabilities of all other samples grow by one common factor
+        for _ in 1:MAX_DEAD_ENDS
+            sample = get_sample_with_message(peps, trial_sampling_cache; mode, alg, timer, trial_state, shared_rows)
+            sample === nothing || return sample
+            trial_sampling_cache = _direct_sampling_cache(trial_state, _sampling_order(peps))
+        end
+        error("$MAX_DEAD_ENDS sweeps in a row ended at a site where neither spin has a weight")
     end
     
     logpc = 0
@@ -526,7 +536,11 @@ function get_sample(peps::AbstractPEPS; mode::Symbol=:full, alg="densitymatrix",
     return S, logpc, env_top
 end
 
-# `get_sample` with a message of the trial state (see `prepare_sampling!`)
+# A sweep that hits a dead end is drawn again, at most this many times. This is very rare. It can happen if the number of up
+# spins is fixed (`Nup`) but the parton Hamiltonian does not conserve Sz
+const MAX_DEAD_ENDS = 100 
+
+# `get_sample` with a message of the trial state (see `prepare_sampling!`). Returns nothing if the sweep ends at a dead end
 function get_sample_with_message(peps::AbstractPEPS, trial_sampling_cache; mode, alg, timer, trial_state, shared_rows)
     Lx, Ly = size(peps)
     S = Array{Int64}(undef, Lx, Ly)
@@ -548,7 +562,7 @@ function get_sample_with_message(peps::AbstractPEPS, trial_sampling_cache; mode,
         for j in 1:Ly
             weights, draw = spin_weights(row, message, sampled, j)
             # draw the spin with these weights times those of the trial state
-            S[i, j], pc = sample_ρr(
+            drawn = sample_ρr(
                 Diagonal(Complex{real(eltype(peps))}.(weights)), # in the precision of the PEPS, for the check of the imaginary part
                 S,
                 i,
@@ -557,6 +571,8 @@ function get_sample_with_message(peps::AbstractPEPS, trial_sampling_cache; mode,
                 trial_sampling_cache,
                 trial_part,
             )
+            drawn === nothing && return nothing
+            S[i, j], pc = drawn
             logpc += log(pc)
             sampled = draw(S[i, j])
         end
