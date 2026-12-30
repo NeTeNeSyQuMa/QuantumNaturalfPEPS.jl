@@ -1568,9 +1568,11 @@ _up_spins(parent::ParticleHoleParent, Nup) = parent.M ÷ 2
 
 # A Slater determinant has no parton in an empty orbital χ and no room for another one in a filled orbital φ:
 # Σ_m conj(χ[m]) f_m and Σ_m φ[m] f†_m give zero. The orbitals need not be orthonormal.
+# Any orthonormal basis of the filled orbitals gives the same GS. So QR is enough, and it always works: the SVD of LAPACK
+# (gesdd) now and then does not converge on orthonormal orbitals, whose singular values are all equal (see `_svd_robust`).
 function _annihilators(parent::SlaterParent)
-    N = size(parent.occupied_orbitals, 2)
-    basis = svd(parent.occupied_orbitals; full=true).U # the first N columns span the filled orbitals
+    n_modes, N = size(parent.occupied_orbitals)
+    basis = qr(parent.occupied_orbitals).Q * Matrix{ComplexF64}(I, n_modes, n_modes) # its first N columns span the filled orbitals
     filled, empty = basis[:, 1:N], basis[:, N+1:end]
     return [conj(empty) zero(filled); zero(empty) filled]
 end
