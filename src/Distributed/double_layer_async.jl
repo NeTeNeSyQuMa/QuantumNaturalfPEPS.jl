@@ -7,7 +7,7 @@ function generate_async_double_layer_envs(peps_::AbstractPEPS; verbose=false)
     slock = Threads.ReentrantLock()
     
     hash_peps = dumb_hash(peps)
-    double_layer_envs = peps.double_layer_envs
+    double_layer_envs = copy(peps.double_layer_envs) # a plain vector of the environments, also if `peps` has an `OpenDoubleLayer`
     run_flag = Threads.Atomic{Bool}(true)
 
     function double_layer_update(peps_::AbstractPEPS)

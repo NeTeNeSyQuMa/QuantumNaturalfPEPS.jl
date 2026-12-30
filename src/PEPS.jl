@@ -17,7 +17,7 @@ mutable struct PEPS <: AbstractPEPS
 
     mask::Matrix
 
-    function PEPS(tensors::Matrix{ITensor}, bond_dim::Integer; sample_dim=bond_dim, contract_dim=3*bond_dim, double_contract_dim=bond_dim,
+    function PEPS(tensors::Matrix{ITensor}, bond_dim::Integer; sample_dim=bond_dim, contract_dim=3*bond_dim, double_contract_dim=max(bond_dim, 4),
                                                                sample_cutoff=1e-13, contract_cutoff=1e-13, double_contract_cutoff=1e-13,
                                                                shift=false, show_warning=false, mask=ones(size(tensors)))
         peps = new(tensors, nothing, bond_dim, sample_dim, sample_cutoff, contract_dim, contract_cutoff, double_contract_dim, double_contract_cutoff, show_warning, mask)
@@ -82,9 +82,7 @@ end
 all_params(peps::AbstractPEPS) = peps.tensors[:]
 function set_params!(peps::AbstractPEPS, tensors)
     peps.tensors = reshape(tensors, size(peps.tensors))
-    if !all(peps.tensors[:] .=== tensors[:])
-        peps.double_layer_envs = nothing
-    end
+    peps.double_layer_envs = nothing
 end
 
 Base.convert(::Type{Vector}, peps::AbstractPEPS; kwargs...) = vec(peps; kwargs...)
@@ -106,7 +104,7 @@ function Base.vec(peps::AbstractPEPS; mask=peps.mask, use_row_major_ordering=fal
     end
 
     # Note: Remove in 1 month or so
-    @warn "(Backward compatibility) Using column-major ordering for vec(peps) and write!(peps). This change was implemented on 22.06.2026. If you want to restart a previous simulation with a saved vec(peps) object, you must set set the keyword argument use_row_major_ordering=true." maxlog=1
+    # @warn "(Backward compatibility) Using column-major ordering for vec(peps) and write!(peps). This change was implemented on 22.06.2026. If you want to restart a previous simulation with a saved vec(peps) object, you must set set the keyword argument use_row_major_ordering=true." maxlog=1
 
     for j in 1:size(peps, 2), i in 1:size(peps, 1)
         if mask[i,j] != 0
@@ -154,8 +152,7 @@ function write!(peps::AbstractPEPS, θ::Vector{T}; reset_double_layer=true, mask
             end
         end
     else
-        # NOTE: Remove in 1 month or so
-        @warn "(Backward compatibility) Using column-major ordering for vec(peps) and write!(peps). This change was implemented on 22.06.2026. If you want to restart a previous simulation with a saved vec(peps) object, you must set set the keyword argument use_row_major_ordering=true." maxlog=1
+        # @warn "(Backward compatibility) Using column-major ordering for vec(peps) and write!(peps). This change was implemented on 22.06.2026. If you want to restart a previous simulation with a saved vec(peps) object, you must set set the keyword argument use_row_major_ordering=true." maxlog=1
         for j in 1:size(peps, 2), i in 1:size(peps, 1)
             if mask[i,j] != 0
                 shift = prod(dim.(inds(peps[i,j])))
@@ -198,6 +195,48 @@ function PEPS(::Type{S}, hilbert::Matrix{Index{Int64}}; bond_dim::Int64=1, tenso
     tensors = isoPEPS_tensor_init(S, hilbert, bond_dim; tensor_init)
     return PEPS(tensors, bond_dim; kwargs...)
 end
+
+"""
+    near_uniform_peps([S,] hilbert::Matrix{Index{Int64}}; bond_dim, noise=0.3, α=3.0, kwargs...)
+
+A PEPS close to the uniform product state, as the start of an optimization together with a trial state:
+```
+    T[s, k₁, …, k₄] = δ(k₁ = … = k₄ = 1) + noise * R[s, k₁, …, k₄]
+```
+Every tensor is 1 in the first state of all its bonds, for every physical state `s`. This part alone gives every
+configuration the same amplitude, so the joint state is exactly the trial state.
+
+`R` are normal random numbers with the decaying spectrum `k^(-α)` on every bond (`multiply_algebraic_spectrum!`),
+which keeps the PEPS well contractable (arXiv:2503.12557). The random part is needed: the exactly uniform PEPS cannot
+be optimized. Its derivatives in all entangling directions vanish, so it stays a product state.
+
+# Arguments
+- `S=Float64`: the element type of the tensors.
+- `hilbert`: the site indices.
+
+# Keyword arguments
+- `bond_dim`: the bond dimension.
+- `noise=0.3`: the size of the random part. Measured for the spinless Hubbard model with bond dimension 2 on the 3×3
+  and 3×4 lattices: with 0.03 and 0.1 the first steps of the optimization are unstable (the natural gradient amplifies
+  the noise), with 0.3 and 1.0 they are not.
+- `α=3.0`: the exponent of the spectrum per bond, which is 1.5 per leg as in arXiv:2503.12557.
+- All other keyword arguments are passed to `PEPS`.
+"""
+function near_uniform_peps(::Type{S}, hilbert::Matrix{Index{Int64}}; bond_dim::Int64, noise::Real=0.3, α::Real=3.0, kwargs...) where {S<:Number}
+    normal_tensor(::Type{ElT}, ingoing_inds, outgoing_inds) where {ElT<:Number} =
+        ITensor(randn(ElT, dim.(ingoing_inds)..., dim.(outgoing_inds)...), ingoing_inds..., outgoing_inds...)
+    peps = PEPS(S, hilbert; bond_dim, tensor_init=normal_tensor, kwargs...)
+    multiply_algebraic_spectrum!(peps, α)
+    for i in 1:size(peps, 1), j in 1:size(peps, 2)
+        site = siteind(peps, i, j)
+        links = Tuple(linkinds(peps, i, j))
+        tensor = noise .* Array(peps[i, j], site, links...)
+        tensor[:, ones(Int, length(links))...] .= 1 # the entries with all bonds in their first state
+        peps[i, j] = ITensor(tensor, site, links...)
+    end
+    return peps
+end
+near_uniform_peps(hilbert::Matrix{Index{Int64}}; kwargs...) = near_uniform_peps(Float64, hilbert; kwargs...)
 
 # alternative initializer that initializes the peps as an isopeps
 #   |
@@ -319,13 +358,16 @@ function ITensors.siteind(peps::AbstractPEPS, i, j)
     if Lx == 1 && Ly == 1
         return firstind(peps[1, 1])
     elseif Lx == 1
-        return uniqueind(peps[i,j], peps[i,j%Ly + 1], peps[i, (j-2+Lx)%Ly+1])
+        return uniqueind(peps[i,j], peps[i,j%Ly + 1], peps[i, (j-2+Ly)%Ly+1])
     elseif Ly == 1
         return uniqueind(peps[i,j], peps[i%Lx+1, j], peps[(i-2+Lx)%Lx+1, j])
     end
-    si = uniqueind(peps[i,j], peps[i%Lx+1, j], peps[(i-2+Lx)%Lx+1, j], peps[i,j%Ly + 1], peps[i, (j-2+Ly)%Ly+1])
-    @assert si !== nothing
-    return si
+    # the index that no neighbour has, as `uniqueind` finds it, but without its many small arrays: every sample asks for it often
+    neighbours = (peps[i%Lx+1, j], peps[(i-2+Lx)%Lx+1, j], peps[i,j%Ly + 1], peps[i, (j-2+Ly)%Ly+1])
+    for index in inds(peps[i,j])
+        any(neighbour -> hasind(neighbour, index), neighbours) || return index
+    end
+    error("the tensor at ($i, $j) has no physical index")
 end
 
 sitedims(peps::AbstractPEPS) = [dim(siteind(peps, i, j)) for i in 1:size(peps, 1), j in 1:size(peps, 2)]
@@ -368,6 +410,22 @@ end
 
 get_projected(peps::AbstractPEPS, Sij::Int64, i::Int64, j::Int64) = peps[i,j] * get_projector(Sij, siteind(peps, i, j))
 get_projected(peps::AbstractPEPS, S::Matrix{Int64}) = get_projected(peps, S, :, :)
+
+# The PEPS as the samples of one batch read it. They need the site indices and the projected tensors many times, and the
+# parameters do not change meanwhile: both are computed once here, the tensors for every spin. Nobody may change them.
+struct ProjectedPEPS{P<:AbstractPEPS} <: AbstractPEPS
+    peps::P
+    siteinds::Matrix{Index{Int64}}
+    projected::Matrix{Vector{ITensor}} # projected[i, j][spin + 1]
+end
+function ProjectedPEPS(peps::AbstractPEPS)
+    sites = siteinds(peps)
+    projected = [[get_projected(peps, spin, site[1], site[2]) for spin in 0:dim(sites[site])-1] for site in CartesianIndices(sites)]
+    return ProjectedPEPS(peps, sites, projected)
+end
+Base.getproperty(peps::ProjectedPEPS, name::Symbol) = getproperty(getfield(peps, :peps), name)
+ITensors.siteind(peps::ProjectedPEPS, i, j) = getfield(peps, :siteinds)[i, j]
+get_projected(peps::ProjectedPEPS, Sij::Int64, i::Int64, j::Int64) = getfield(peps, :projected)[i, j][Sij+1]
 
 function contract_peps_exact(peps)
     x = 1

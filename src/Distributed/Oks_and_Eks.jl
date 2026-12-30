@@ -5,6 +5,20 @@ function compute_importance_weights(logψs, logpcs)
     return exp.(log_ratios .- logZ)
 end
 
+# Runs f(1), ..., f(n) on the Julia threads, with one BLAS thread, because the Julia threads already use the cores.
+# Afterwards BLAS gets its old number of threads back. With one Julia thread BLAS keeps its threads.
+function foreach_thread(f, n)
+    blas_threads = BLAS.get_num_threads()
+    Threads.nthreads() > 1 && BLAS.set_num_threads(1)
+    try
+        Threads.@threads for i in 1:n
+            f(i)
+        end
+    finally
+        BLAS.set_num_threads(blas_threads)
+    end
+end
+
 function generate_Oks_and_Eks(peps::AbstractPEPS, ham::OpSum; kwargs...)
     hilbert = siteinds(peps)
     ham_op = TensorOperatorSum(ham, hilbert)
@@ -14,8 +28,7 @@ end
 function generate_Oks_and_Eks(peps::AbstractPEPS, ham_op::TensorOperatorSum;
                               trial_state::AbstractTrialState=IdentityState(dim(siteinds(peps)[1])),
                               threaded=false, multiproc=false, shared_array=true, async_double_layers=false, verbose=false,
-                              fix_trial_state=false, fix_peps=false, lookahead_depth=0, kwargs...)
-    _validate_direct_lookahead(trial_state, lookahead_depth)
+                              fix_trial_state=false, fix_peps=false, kwargs...)
     fix_peps && fix_trial_state && throw(ArgumentError(
         "fix_peps=true and fix_trial_state=true leaves nothing to optimize",
     ))
@@ -33,6 +46,11 @@ function generate_Oks_and_Eks(peps::AbstractPEPS, ham_op::TensorOperatorSum;
         peps.mask = zeros(size(peps.mask))
     end
 
+    # states that do not fit together are refused here, before a background task is started
+    nr_trial_parameters = length(Parameters(trial_state))
+    nr_nonholomorphic = nr_log_derivatives(trial_state) - nr_trial_parameters
+    nr_nonholomorphic > 0 && !(eltype(peps) <: Complex) && throw(ArgumentError("a trial state with complex parameters needs a complex PEPS, got a PEPS of $(eltype(peps))"))
+
     local double_layer_update, stop_thread
     if async_double_layers
         double_layer_update, stop_thread = generate_async_double_layer_envs(peps; verbose)
@@ -44,14 +62,30 @@ function generate_Oks_and_Eks(peps::AbstractPEPS, ham_op::TensorOperatorSum;
     
     if multiproc
         if shared_array
-            Oks_and_Eks_func = generate_Oks_and_Eks_multiproc_sharedarrays(peps, ham_op; trial_state=trial_state, threaded, double_layer_update, lookahead_depth, kwargs...)
+            Oks_and_Eks_func = generate_Oks_and_Eks_multiproc_sharedarrays(peps, ham_op; trial_state=trial_state, threaded, double_layer_update, kwargs...)
         else
-            Oks_and_Eks_func = generate_Oks_and_Eks_multiproc(peps, ham_op; trial_state=trial_state, threaded, double_layer_update, lookahead_depth, kwargs...)
+            Oks_and_Eks_func = generate_Oks_and_Eks_multiproc(peps, ham_op; trial_state=trial_state, threaded, double_layer_update, kwargs...)
         end
     elseif threaded
-        Oks_and_Eks_func = generate_Oks_and_Eks_threaded(peps, ham_op; trial_state=trial_state, double_layer_update, lookahead_depth, kwargs...)
+        Oks_and_Eks_func = generate_Oks_and_Eks_threaded(peps, ham_op; trial_state=trial_state, double_layer_update, kwargs...)
     else
-        Oks_and_Eks_func = generate_Oks_and_Eks_singlethread(peps, ham_op; trial_state=trial_state, double_layer_update, lookahead_depth, kwargs...)
+        Oks_and_Eks_func = generate_Oks_and_Eks_singlethread(peps, ham_op; trial_state=trial_state, double_layer_update, kwargs...)
+    end
+
+    # What QuantumNaturalGradient has to know about the trial state besides the samples. AdaptiveEuler reads the first two.
+    extra_entries = Dict{Symbol,Any}()
+    if nr_trial_parameters > 0
+        extra_entries[:nr_trial_parameters] = nr_trial_parameters
+        extra_entries[:step_is_allowed] = Δθ -> step_is_allowed(trial_state, Δθ[end-nr_trial_parameters+1:end])
+    end
+    if nr_nonholomorphic > 0
+        # Complex hoppings: the trial state returns the derivatives with respect to their real and to their imaginary
+        # parts. The entry :nr_nonholomorphic tells QuantumNaturalGradient so, which then solves for real parameters.
+        extra_entries[:nr_nonholomorphic] = nr_nonholomorphic
+    end
+    if !isempty(extra_entries)
+        driver = Oks_and_Eks_func
+        Oks_and_Eks_func = (Θ, sample_nr; kwargs...) -> merge(driver(Θ, sample_nr; kwargs...), extra_entries)
     end
 
     if async_double_layers
@@ -63,26 +97,31 @@ end
 
 # Trial-state-only optimization (no PEPS): same dispatcher interface as the joint PEPS version,
 # routing to the singlethread/threaded/multiproc/sharedarray Slater variants.
+# For the same step `Euler` needs twice the lr of before 2026-12-22: the log-derivatives were half of the true ones.
 function generate_Oks_and_Eks(H_BdG_exact::Hermitian, H_BdG_func::Function, N::Int;
                             trial_state_type::Type{<:AbstractTrialState}=GaussianState,
                             threaded=false, multiproc=false, shared_array=true,
                             kwargs...)
+    local driver
     if multiproc
         if shared_array
-            return generate_Oks_and_Eks_multiproc_sharedarrays(H_BdG_exact, H_BdG_func, N; trial_state_type, kwargs...)
+            driver = generate_Oks_and_Eks_multiproc_sharedarrays(H_BdG_exact, H_BdG_func, N; trial_state_type, kwargs...)
         else
-            return generate_Oks_and_Eks_multiproc(H_BdG_exact, H_BdG_func, N; trial_state_type, kwargs...)
+            driver = generate_Oks_and_Eks_multiproc(H_BdG_exact, H_BdG_func, N; trial_state_type, kwargs...)
         end
     elseif threaded
-        return generate_Oks_and_Eks_threaded(H_BdG_exact, H_BdG_func, N; trial_state_type, kwargs...)
+        driver = generate_Oks_and_Eks_threaded(H_BdG_exact, H_BdG_func, N; trial_state_type, kwargs...)
+    else
+        driver = generate_Oks_and_Eks_singlethread(H_BdG_exact, H_BdG_func, N; trial_state_type, kwargs...)
     end
 
-    if trial_state_type == GaussianState
-        return generate_Oks_and_Eks_singlethread(H_BdG_exact, H_BdG_func, N; trial_state_type, kwargs...)
+    # What QuantumNaturalGradient has to know (see its `real_problem`): complex parameters have two log-derivatives each, as next
+    # to a PEPS, and real parameters with complex log-derivatives need a real step.
+    return function (η, sample_nr; kwargs2...)
+        result = driver(η, sample_nr; kwargs2...)
+        eltype(η) <: Real || return merge(result, Dict(:nr_nonholomorphic => length(η)))
+        return eltype(get(result, :Oks, Float64[])) <: Real ? result : merge(result, Dict(:real_parameters => true))
     end
-    # add more trial states here
-
-    error("Trial state type $(trial_state_type) not implemented for trial-state-only optimization.")
 end
 
 
@@ -93,29 +132,23 @@ function generate_Oks_and_Eks_singlethread(peps::AbstractPEPS, ham_op::TensorOpe
                                            timer=TimerOutput(), double_layer_update=update_double_layer_envs!,
                                            kwargs...)
     function Oks_and_Eks_(Θ::Vector{T}, sample_nr::Integer; kwargs2...) where T
-        if length(kwargs2) > 0
-            kwargs_new = Dict{Symbol,Any}() # Fix of bug in julias merge function
-            kwargs = merge(kwargs_new, kwargs, kwargs2)
-        end
         write!(peps, Θ[1:(length(Θ)-length(Parameters(trial_state)))])
         write!(trial_state, Θ[(length(Θ)-length(Parameters(trial_state))+1):end])
 
         @timeit timer "double_layer_envs" double_layer_update(peps) # update the double layer environments once for the peps 
         
-        return @timeit timer "Oks_and_Eks" Oks_and_Eks_singlethread(peps, ham_op, sample_nr; trial_state=trial_state, timer=timer, kwargs...)
+        prepare_sampling!(trial_state, peps) # once per call: the trial state builds its proposal for the new parameters
+        return @timeit timer "Oks_and_Eks" Oks_and_Eks_singlethread(peps, ham_op, sample_nr; trial_state=trial_state, timer=timer, kwargs..., kwargs2...)
     end
 
-    # TODO: How to combine with trial state?
     function Oks_and_Eks_(peps_::Parameters{<:AbstractPEPS}, sample_nr::Integer; kwargs2...)
         peps_ = peps_.obj
         if getfield(peps_, :double_layer_envs) === nothing
             @timeit timer "double_layer_envs" double_layer_update(peps_)
         end
 
-        if length(kwargs2) > 0
-            kwargs = merge(kwargs, kwargs2)
-        end
-        return @timeit timer "Oks_and_Eks" Oks_and_Eks_singlethread(peps_, ham_op, sample_nr; trial_state=IdentityState(dim(siteinds(peps)[1])), timer=timer, kwargs...)
+        prepare_sampling!(trial_state, peps_) # once per call: the trial state builds its proposal for the new parameters
+        return @timeit timer "Oks_and_Eks" Oks_and_Eks_singlethread(peps_, ham_op, sample_nr; trial_state=trial_state, timer=timer, kwargs..., kwargs2...)
     end
 
     return Oks_and_Eks_
@@ -130,12 +163,9 @@ function generate_Oks_and_Eks_singlethread(H_BdG_exact::Hermitian, H_BdG_func::F
 
     if trial_state_type == GaussianState
         function Oks_and_Eks_(η::Vector{T}, sample_nr::Integer; kwargs2...) where T
-            if length(kwargs2) > 0
-                kwargs = merge(kwargs, kwargs2)
-            end
             # create the trial state from η
             GS = GaussianState(H_BdG_func, N; η=η, parity_sector=parity_sector, target_state=target_state)
-            return @timeit timer "Oks_and_Eks" Oks_and_Eks_singlethread_Slater(GS, H_BdG_exact, sample_nr; timer=timer, kwargs...)
+            return @timeit timer "Oks_and_Eks" Oks_and_Eks_singlethread_Slater(GS, H_BdG_exact, sample_nr; timer=timer, kwargs..., kwargs2...)
         end
         return Oks_and_Eks_
     end
@@ -144,22 +174,65 @@ function generate_Oks_and_Eks_singlethread(H_BdG_exact::Hermitian, H_BdG_func::F
     error("Trial state type $(trial_state_type) not implemented for trial-state-only optimization.")
 end
 
+# Draws one sample for every column of `Oks` and writes its log-derivatives there. Samples with the same configuration are
+# evaluated once: the first one is, the others get a copy of its values. The columns are shared out equally among `n_tasks` tasks,
+# which `loop` runs (`foreach_thread`, or `foreach_serial` for one task). With a `seed` the task i starts with the random seed `seed + i`.
+function sample_rows!(Oks, state, ham, loop, n_tasks; seed=nothing, kwargs...)
+    state isa AbstractPEPS && (state = ProjectedPEPS(state)) # computes the projected tensors once for all samples
+    n = size(Oks, 2)
+    eltype_ = eltype(state)
+    samples, drawn = Vector{Matrix{Int}}(undef, n), Vector{Matrix{Int}}(undef, n) # S and the S₀ it comes from
+    Eks = Vector{eltype_}(undef, n)
+    logψs = Vector{Complex{real(eltype_)}}(undef, n)
+    logpcs = Vector{real(eltype_)}(undef, n)
+    contract_dims = Vector{Int}(undef, n)
+    logpc_of = Vector{Any}(undef, n)
+    first_column = Dict{Matrix{Int},Int}() # configuration => the column where it is evaluated
+    first_column_lock = ReentrantLock()
+    shared_rows = SharedRows()
+    columns(i) = (i-1)*(n÷n_tasks)+1:i*(n÷n_tasks)
+
+    loop(n_tasks) do i
+        seed === nothing || Random.seed!(seed + i)
+        for j in columns(i)
+            S, S0, logpcs[j], env_top = draw_configuration(state, ham; shared_rows, kwargs...)
+            samples[j], drawn[j] = S, S0
+            lock(() -> get!(first_column, S, j), first_column_lock) == j || continue
+            _, E, logψs[j], contract_dims[j], logpc_of[j] = evaluate_configuration(state, ham, S, S0, env_top; Ok=view(Oks, :, j), kwargs...)
+            if eltype_ <: Real && abs(imag(E)) > 10^-6
+                @warn "Large imaginary part detected"
+            end
+            Eks[j] = eltype_ <: Real ? real(E) : E
+        end
+    end
+    loop(n_tasks) do i
+        for j in columns(i)
+            s = first_column[samples[j]]
+            logpcs[j] = logpc_of[s](drawn[j], logpcs[j])
+            s == j && continue
+            Eks[j], logψs[j], contract_dims[j] = Eks[s], logψs[s], contract_dims[s]
+            Oks[:, j] .= view(Oks, :, s)
+        end
+    end
+    return Eks, logψs, samples, logpcs, contract_dims
+end
+foreach_serial(f, n) = foreach(f, 1:n)
+
+# The number type of the log-derivatives of a sample. Those of a Gaussian state are real if its parameters and its Hamiltonian
+# are real for all values of the parameters: H(η) and the derivatives, which do not depend on η.
+eltype_Oks(state) = eltype(state)
+function eltype_Oks(GS::GaussianState)
+    is_real = eltype(GS.η) <: Real && all(isreal(value) for dH in GS.loggrad_cache.hamiltonian_derivatives for (_, _, value) in dH) &&
+        isreal(GS.H_BdG_func(GS.η, GS.N))
+    return is_real ? Float64 : ComplexF64
+end
+
 # The central function is Oks and Eks
 function Oks_and_Eks_singlethread(peps::AbstractPEPS, ham_op::TensorOperatorSum, sample_nr::Integer; trial_state::AbstractTrialState=IdentityState(dim(siteinds(peps)[1])), timer=TimerOutput(), kwargs...)
     eltype_ = eltype(peps)
-    eltype_real = real(eltype_)
     
-    Oks = Matrix{eltype_}(undef, length(peps)+length(Parameters(trial_state)), sample_nr)
-    Eks = Vector{eltype_}(undef, sample_nr)
-    logψs = Vector{Complex{eltype_real}}(undef, sample_nr)
-    samples = Vector{Matrix{Int}}(undef, sample_nr)
-    logpc = Vector{eltype_real}(undef, sample_nr)
-    contract_dims = Vector{Int}(undef, sample_nr)
-
-    for i in 1:sample_nr
-        Ok_view = @view Oks[:, i]
-        _, Eks[i], logψs[i], samples[i], logpc[i], contract_dims[i] = Ok_and_Ek(peps, ham_op; trial_state=trial_state, timer, Ok=Ok_view, kwargs...)
-    end
+    Oks = Matrix{eltype_}(undef, length(peps)+nr_log_derivatives(trial_state), sample_nr)
+    Eks, logψs, samples, logpc, contract_dims = sample_rows!(Oks, peps, ham_op, foreach_serial, 1; trial_state=trial_state, timer, kwargs...)
     
     #return Ok, E_loc, logψ, samples, compute_importance_weights(logψ, logpc)
     Dict(:Oks => transpose(Oks), :Eks => Eks, :logψs => logψs, :samples => samples, :weights => compute_importance_weights(logψs, logpc), :contract_dims => contract_dims)
@@ -172,24 +245,10 @@ end
 
 # The central function is Oks and Eks
 function Oks_and_Eks_singlethread_Slater(GS::GaussianState, H_BdG_exact::Hermitian, sample_nr::Integer; timer=TimerOutput(), kwargs...)
-    eltype_ = ComplexF64
-    eltype_real = real(eltype_)
-
-    amp_cache = @timeit timer "amp_cache_base" build_amplitude_cache(GS)
-    # slater_loggrad_cache = @timeit timer "slater_loggrad_cache" build_slater_loggradient_cache(GS)
     SlaterConnections = @timeit timer "SlaterConnections" get_Slater_Ek_terms(H_BdG_exact)
     
-    Oks = Matrix{eltype_}(undef, length(GS.η), sample_nr)
-    Eks = Vector{eltype_}(undef, sample_nr)
-    logψs = Vector{Complex{eltype_real}}(undef, sample_nr)
-    samples = Vector{Matrix{Int}}(undef, sample_nr)
-    logpc = Vector{eltype_real}(undef, sample_nr)
-    contract_dims = Vector{Int}(undef, sample_nr)
-
-    for i in 1:sample_nr
-        Ok_view = @view Oks[:, i]
-        _, Eks[i], logψs[i], samples[i], logpc[i], contract_dims[i] = Ok_and_Ek(GS, H_BdG_exact; timer, Ok=Ok_view, amp_cache, SlaterConnections, kwargs...)
-    end
+    Oks = Matrix{eltype_Oks(GS)}(undef, nr_log_derivatives(GS), sample_nr)
+    Eks, logψs, samples, logpc, contract_dims = sample_rows!(Oks, GS, H_BdG_exact, foreach_serial, 1; timer, SlaterConnections, kwargs...)
     
     #return Ok, E_loc, logψ, samples, compute_importance_weights(logψ, logpc)
     Dict(:Oks => transpose(Oks), :Eks => Eks, :logψs => logψs, :samples => samples, :weights => compute_importance_weights(logψs, logpc), :contract_dims => contract_dims)

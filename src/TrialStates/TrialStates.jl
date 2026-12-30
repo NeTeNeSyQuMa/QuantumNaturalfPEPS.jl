@@ -40,5 +40,39 @@ get_amplitude(state::FrozenTrialState, args...) = get_amplitude(state.state, arg
 Parameters(::FrozenTrialState) = []
 Base.eltype(state::FrozenTrialState) = eltype(state.state)
 
+# The number of log-derivatives that `get_Ok` writes for the trial state: one per real parameter. A complex parameter has two,
+# because the amplitude depends on it and on its complex conjugate: first come the derivatives with respect to the real parts
+# of all parameters, then those with respect to their imaginary parts.
+nr_log_derivatives(state::AbstractTrialState) = (eltype(Parameters(state)) <: Real ? 1 : 2) * length(Parameters(state))
+
+# The largest imaginary part that `parameters_like` ignores when real parameters are handed in as complex numbers,
+# relative to the norm of the parameters.
+const REAL_PARAMETER_TOLERANCE = 1e-12
+
+# The new parameters `η` of a trial state as numbers of the same kind as its present ones, `old`. The optimizer hands in
+# complex numbers next to a complex PEPS. A state with real parameters keeps real ones and refuses an imaginary part.
+function parameters_like(old::AbstractVector{<:Number}, η::AbstractVector{<:Number})
+    length(η) == length(old) || throw(DimensionMismatch("the state has $(length(old)) parameters, got $(length(η))"))
+    all(isfinite, η) || throw(ArgumentError("the parameters of the trial state are not finite"))
+    eltype(old) <: Real || return ComplexF64.(η)
+    tolerance = REAL_PARAMETER_TOLERANCE * max(1.0, norm(η))
+    maximum(abs, imag.(η); init=0.0) <= tolerance || throw(ArgumentError(
+        "real parameters received an imaginary part. Next to a complex PEPS the parameters must be complex: build " *
+        "the Gaussian state with η=complex(η)",
+    ))
+    return Float64.(real.(η))
+end
+
+# `false` if the change `δη` of the parameters could make the trial state jump to another one. The integrator
+# AdaptiveEuler of QuantumNaturalGradient asks this before it takes a step. Only the GutzwillerProjectedState has such a
+# check. A GaussianState jumps in the same way if a filled and an empty level cross, but its steps are always allowed.
+step_is_allowed(::AbstractTrialState, δη) = true
+
+# Evaluates the trial-state amplitudes of configurations close to `sample` (the flipped configurations of a
+# local energy) with `get_amplitude`. States without a dedicated cache return themselves.
+trial_amplitude_cache(state::AbstractTrialState, sample) = state
+trial_amplitude_cache(state::FrozenTrialState, sample) = trial_amplitude_cache(state.state, sample)
+
 include("GaussianState.jl")
+include("GaussianSuperposition.jl")
 include("GutzwillerProjectedState.jl")

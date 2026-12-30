@@ -7,6 +7,7 @@ function multiply_spectrum!(peps::AbstractPEPS, spectrum)
             peps[i, j] = apply(peps[i, j], t)
         end
     end
+    peps.double_layer_envs = nothing
     return peps
 end
 

@@ -14,12 +14,20 @@ function get_ExpectationValue(peps::AbstractPEPS, O;
             O_op[i] = TensorOperatorSum(O[i], hilbert)
         end
     end
+
+    # force the existence of double layer envs BEFORE multithreading to avoid race condition.
+    if getfield(peps, :double_layer_envs) === nothing
+        update_double_layer_envs!(peps)
+    end
+    prepare_sampling!(trial_state, peps) # the trial state builds its proposal for this PEPS
+
     if multiproc
         #get_ExpectationValues_singlethread(peps, [O_op[1]]; it=1)
         return get_ExpectationValues_multiproc(peps, O_op; trial_state=trial_state, it=it)
     elseif threaded
         get_ExpectationValues_singlethread(peps, [O_op[1]]; it=1)
-        return get_ExpectationValues_multithread(peps, O_op; trial_state=trial_state, it=it)
+        out = get_ExpectationValues_multithread(peps, O_op; trial_state=trial_state, it=it)
+        return out[:Obs], compute_importance_weights(out[:logψs], out[:logpcs]) # the same two values as without threads
     else
         return get_ExpectationValues_singlethread(peps, O_op; trial_state=trial_state, it=it)
     end
@@ -35,7 +43,7 @@ function get_ExpectationValues_multithread(peps, O_op;
     logψs = Array{Complex}(undef, k*nr_threads)
     logpcs = Array{Complex}(undef, k*nr_threads)
     
-    Threads.@threads for i in 1:nr_threads
+    foreach_thread(nr_threads) do i
             slice = (1+(i-1)*k):(i*k)
             Obser = @view Obs[slice, :]
             logψ_thread = @view logψs[slice]
@@ -66,15 +74,20 @@ function get_ExpectationValues!(peps, O_op, Observable, logψ, logpc;
         S, logpc[i], env_top = get_sample(peps; trial_state=trial_state)
 
         logψ[i], env_top, env_down, max_bond = get_logψ_and_envs(peps, S, env_top)
-        h_envs_r, h_envs_l = get_all_horizontal_envs(peps, env_top, env_down, S)
-        fourb_envs_r, fourb_envs_l = get_all_4b_envs(peps, env_top, env_down, S)
+        arrays = get_arrays(peps, env_top, env_down)
+        h_envs_r, h_envs_l = get_all_horizontal_envs(peps, env_top, env_down, S; arrays)
+        fourb_envs_r, fourb_envs_l = get_all_4b_envs(peps, env_top, env_down, S; arrays)
 
         logψ[i] += log(get_amplitude(trial_state, collect(vec(S))))
+        if real(logψ[i]) == -Inf # S has the weight zero, its local values do not exist
+            Observable[i, :] .= 0
+            continue
+        end
 
         logψ_flipped = Dict{Any, Number}()
         for j in 1:length(O_op)
             O_terms = QuantumNaturalGradient.get_precomp_sOψ_elems(O_op[j], S; get_flip_sites=true)
-            Observable[i,j] = get_Ek(peps, O_op[j], env_top, env_down, S, logψ[i]; trial_state=trial_state, h_envs_r, h_envs_l, fourb_envs_r, fourb_envs_l, logψ_flipped, Ek_terms=O_terms)
+            Observable[i,j] = get_Ek(peps, O_op[j], env_top, env_down, S, logψ[i]; trial_state=trial_state, h_envs_r, h_envs_l, fourb_envs_r, fourb_envs_l, logψ_flipped, Ek_terms=O_terms, arrays)
         end
     end
 
@@ -129,9 +142,10 @@ function weighted_mean_error(O_loc, importance_weights)
     var = real(sum(w .* abs2.(O_loc[:,1] .- μ)) / sumw)
     neff = 1 / sum( abs2.(w ./ sumw))
     # neff = abs2(sumw) / sum(abs2, w)
-    std_err = sqrt(var / max(neff, 1e-12))
+    # μ is a ratio of two sampled sums, this is its error to first order. var / neff is right only if O_loc is real and independent of w
+    std_err = sqrt(sum(abs2.(w .* real.(O_loc[:,1] .- μ)))) / real(sumw)
 
-    return μ, std_err, neff
+    return μ, std_err, var, neff
 end
 
 """

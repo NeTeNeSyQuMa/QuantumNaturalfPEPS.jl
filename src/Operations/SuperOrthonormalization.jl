@@ -189,6 +189,7 @@ function split_merge!(peps::Union{QuantumNaturalfPEPS.PEPS, Matrix{ITensor}}; sp
     end
     if isa(peps, QuantumNaturalfPEPS.PEPS)
         peps.bond_dim = new_dim
+        peps.double_layer_envs = nothing
     end
     return Sx, Sy, peps, lognorm
 end

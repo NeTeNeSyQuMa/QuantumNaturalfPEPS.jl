@@ -5,6 +5,14 @@ using ITensors, ITensorMPS
 using LinearAlgebra
 using Random
 
+#= 
+    This test file tests the sampling for the 3 cases:
+        1. |Ψ> = |Id> ⊗ |Slater>
+        2. |Ψ> = |PEPS> ⊗ |Id>
+        3. |Ψ> = |PEPS> ⊗ |Slater>
+    and compares against the exact probabilities.
+=#
+
 Random.seed!(1234)
 
 #= 
@@ -441,5 +449,70 @@ end
             # test if sampled distribution matches exact distribution
             @test isapprox(p_samples, p_exact; atol=tol)
         end
+    end
+end;
+
+#=
+    Additions on a 3x2 lattice, with the exact values from peps-tests/helpers/exact_reference.jl. Each one looks at something
+    that the tests above cannot see:
+        1. The probability that get_sample reports. The tests above use only the drawn configuration, but the importance
+           weights are divided by this number: if it is wrong, every energy of a joint state is wrong.
+        2. The drawn samples on a lattice that is not square: with Lx = Ly a mix-up of Lx and Ly in the numbering of the sites
+           is invisible. This also checks that a configuration with the amplitude 0 is never drawn, and rare configurations.
+        3. The field of the PEPS, which goes into the proposal of a Gutzwiller projected Gaussian state (GWGS).
+=#
+isdefined(@__MODULE__, :ExactReference) || include(joinpath(@__DIR__, "peps-tests", "helpers", "exact_reference.jl"))
+using .ExactReference
+
+@testset "Test: Sampling on a 3x2 lattice" begin
+    gaussian_state = get_gaussian_state()
+    gaussian_conditionals = get_gaussian_conditionals(gaussian_state)
+    peps = get_peps()
+    peps_weights = get_exact_weights(peps) # |amplitude|² of all configurations
+
+    @testset "get_sample reports the probability of the draw" begin
+        projected_state = get_gwgs()
+        QuantumNaturalfPEPS.prepare_sampling!(projected_state, peps)
+        for (state, conditionals, message) in (
+            (gaussian_state, gaussian_conditionals, no_message),
+            (projected_state, get_gwgs_conditionals(projected_state), get_gwgs_message(projected_state)),
+        )
+            for _ in 1:20
+                S, logpc, _ = QuantumNaturalfPEPS.get_sample(peps; trial_state=state)
+                @test logpc ≈ get_exact_log_proposal(peps_weights, conditionals, S; message) atol = ROUNDING
+            end
+        end
+    end
+
+    @testset "Drawn samples of |PEPS> ⊗ |Slater> against the amplitudes" begin
+        probabilities = [exp(get_exact_log_proposal(peps_weights, gaussian_conditionals, S)) for S in configurations]
+        @test sum(probabilities) ≈ 1 atol = ROUNDING # no normalization by hand
+
+        # eight tasks with their own random numbers: the samples do not depend on the number of threads
+        nsamples = 40_000
+        QuantumNaturalfPEPS.update_double_layer_envs!(peps)
+        tasks = [Threads.@spawn [QuantumNaturalfPEPS.get_sample(peps; trial_state=gaussian_state)[1] for _ in 1:nsamples÷8] for _ in 1:8]
+        samples = reduce(vcat, fetch.(tasks))
+        counts = [count(==(S), samples) for S in configurations]
+        expected = nsamples .* probabilities
+
+        # configurations with an odd number of particles have the amplitude 0, so they must never be drawn
+        @test sum(counts[probabilities .< ROUNDING]) == 0
+
+        # χ² = Σ (counts - expected)² / expected sees also a wrong probability of a rare configuration, which is lost in the
+        # distance of all probabilities. For a correct sampler it has the mean ν = number of cells - 1 and the variance 2ν:
+        # accepted up to 3 standard deviations above the mean. This holds for cells with an expected count of 5 or more, so
+        # the rarest configurations are added up to one such cell.
+        rarest_first = sortperm(expected)
+        n_rare = max(count(<(5), expected), findfirst(>=(5), cumsum(expected[rarest_first])))
+        to_cells(x) = [sum(x[rarest_first[1:n_rare]]); x[rarest_first[n_rare+1:end]]]
+        χ² = sum((to_cells(counts) .- to_cells(expected)) .^ 2 ./ to_cells(expected))
+        ν = length(to_cells(counts)) - 1
+        @test χ² < ν + 3sqrt(2ν)
+    end
+
+    @testset "Field of the PEPS ($type)" for type in (Float64, ComplexF64)
+        peps = get_peps(; type)
+        @test relative_deviation(QuantumNaturalfPEPS.peps_field(peps), get_exact_field(peps)) < ROUNDING
     end
 end;

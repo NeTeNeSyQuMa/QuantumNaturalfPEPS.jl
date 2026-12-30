@@ -51,13 +51,6 @@ function triangular_torus_bonds(
             target = (wrapped_x, wrapped_y)
             winding = (winding_x, winding_y)
 
-            source_index = (y - 1) * Lx + x
-            target_index = (wrapped_y - 1) * Lx + wrapped_x
-            source_index != target_index || throw(ArgumentError(
-                "shell-$shell bond $((x, y)) -> $target wraps onto itself; " *
-                "choose a larger torus",
-            ))
-
             push!(bonds, (;
                 source=(x, y),
                 target,
@@ -102,6 +95,47 @@ function _triangular_open_bonds(
     end
 
     return bonds
+end
+
+"""
+    triangular_lattice_bonds(Lx, Ly; boundary=:open, shear=0, shell=1)
+
+Return the triangular-lattice bonds used by the physical `J1-J2` Hamiltonian.
+This is the common bond-enumeration entry point for PEPS and one-dimensional
+snake-MPS representations. See [`triangular_torus_bonds`](@ref) for the bond
+metadata and the convention used for periodic boundaries.
+"""
+function triangular_lattice_bonds(
+    Lx::Integer,
+    Ly::Integer;
+    boundary::Symbol=:open,
+    shear::Integer=0,
+    shell::Integer=1,
+)
+    boundary in (:open, :periodic) || throw(ArgumentError(
+        "boundary must be :open or :periodic, got $boundary",
+    ))
+    if boundary == :open
+        iszero(shear) || throw(ArgumentError("shear is only supported with periodic boundaries"))
+        return _triangular_open_bonds(Lx, Ly; shell)
+    end
+    return triangular_torus_bonds(Lx, Ly; shear, shell)
+end
+
+"""
+    snake_site_index(site, Lx, Ly)
+
+Map a two-dimensional site `(x, y)` to a one-dimensional row-wise snake
+ordering. Odd rows run from left to right and even rows from right to left.
+"""
+function snake_site_index(site::Tuple{<:Integer,<:Integer}, Lx::Integer, Ly::Integer)
+    Lx >= 1 || throw(ArgumentError("Lx must be positive"))
+    Ly >= 1 || throw(ArgumentError("Ly must be positive"))
+    x, y = site
+    1 <= x <= Lx || throw(BoundsError((1:Lx, 1:Ly), site))
+    1 <= y <= Ly || throw(BoundsError((1:Lx, 1:Ly), site))
+    offset = (y - 1) * Lx
+    return offset + (isodd(y) ? x : Lx - x + 1)
 end
 
 _aux_triangular_hopping(hopping::Number, source, unwrapped_target, direction) = hopping # uniform hopping
@@ -255,37 +289,11 @@ function hamiltonian_J1J2_H(
 
     hamiltonian = OpSum()
     spin_components = ("Sx", "Sy", "Sz")
-    function bonds(shell)
-        if boundary == :open
-            return _triangular_open_bonds(Lx, Ly; shell)
-        end
-        return triangular_torus_bonds(Lx, Ly; shear, shell)
-    end
-
-    if !iszero(J1)
-        for bond in bonds(1)
+    for (J, shell) in ((J1, 1), (J2, 2))
+        iszero(J) && continue
+        for bond in triangular_lattice_bonds(Lx, Ly; boundary, shear, shell)
             for component in spin_components
-                hamiltonian += (
-                    J1,
-                    component,
-                    bond.source,
-                    component,
-                    bond.target,
-                )
-            end
-        end
-    end
-
-    if !iszero(J2)
-        for bond in bonds(2)
-            for component in spin_components
-                hamiltonian += (
-                    J2,
-                    component,
-                    bond.source,
-                    component,
-                    bond.target,
-                )
+                hamiltonian += (J, component, bond.source, component, bond.target)
             end
         end
     end
@@ -297,6 +305,60 @@ function hamiltonian_J1J2_H(
     end
 
     return hamiltonian
+end
+
+"""
+    hamiltonian_J1J2_H_snake_mpo(
+        sites, Lx, Ly; J1, J2, H, boundary=:open, shear=0
+    )
+
+Construct an MPS MPO for the same physical triangular-lattice Hamiltonian as
+[`hamiltonian_J1J2_H`](@ref), with two-dimensional coordinates mapped to a
+row-wise snake ordering by [`snake_site_index`](@ref).
+
+The exchange is written as
+`Sz_i Sz_j + (S+_i S-_j + S-_i S+_j)/2`, which is exactly equivalent to
+`Sx_i Sx_j + Sy_i Sy_j + Sz_i Sz_j` and preserves total `Sz` explicitly when
+the supplied site indices carry quantum numbers.
+"""
+function hamiltonian_J1J2_H_snake_mpo(
+    sites::AbstractVector{<:Index},
+    Lx::Integer,
+    Ly::Integer;
+    J1::Real,
+    J2::Real,
+    H::Real,
+    boundary::Symbol=:open,
+    shear::Integer=0,
+)
+    length(sites) == Lx * Ly || throw(DimensionMismatch(
+        "expected Lx*Ly = $(Lx * Ly) site indices, got $(length(sites))",
+    ))
+    # Validate the geometry even when both exchange couplings vanish.
+    triangular_lattice_bonds(Lx, Ly; boundary, shear, shell=1)
+
+    hamiltonian = OpSum()
+    function add_exchange!(coupling, shell)
+        iszero(coupling) && return
+        for bond in triangular_lattice_bonds(Lx, Ly; boundary, shear, shell)
+            i = snake_site_index(bond.source, Lx, Ly)
+            j = snake_site_index(bond.target, Lx, Ly)
+            hamiltonian += (coupling, "Sz", i, "Sz", j)
+            hamiltonian += (coupling / 2, "S+", i, "S-", j)
+            hamiltonian += (coupling / 2, "S-", i, "S+", j)
+        end
+        return
+    end
+    add_exchange!(J1, 1)
+    add_exchange!(J2, 2)
+
+    if !iszero(H)
+        for y in 1:Ly, x in 1:Lx
+            hamiltonian += (-H, "Sz", snake_site_index((x, y), Lx, Ly))
+        end
+    end
+
+    return MPO(hamiltonian, sites)
 end
 
 function hamiltonain_J1J2(J1, J2, Lx, Ly; operators=["X", "Y", "Z"])
@@ -319,119 +381,92 @@ function hamiltonain_J1J2(J1, J2, Lx, Ly; operators=["X", "Y", "Z"])
     return ham_J1J2
 end
 
+#= CSL Hamiltonian =#
 
-# Define Helper Functions for P Operators
-function P_matrix(factor)
-    # Create an 8-index tensor and fill specific indices with the factor.
-    P = zeros(ComplexF64, 2, 2, 2, 2, 2, 2, 2, 2)
-    for i1 in 1:2, i2 in 1:2, i3 in 1:2, i4 in 1:2
-        P[i1, i2, i2, i3, i3, i4, i4, i1] = factor
+"""
+    hamiltonian_CSL(hilbert, J1, J2, lambda; operators=["X", "Y", "Z"])
+
+Construct the spin-1/2 Hamiltonian of a chiral spin liquid on the square lattice with open boundaries, Eq. (1) of
+[arXiv:2201.07758](https://arxiv.org/abs/2201.07758),
+
+```math
+H = J₁ ∑_{⟨i,j⟩} Sᵢ⋅Sⱼ + J₂ ∑_{⟨⟨i,j⟩⟩} Sᵢ⋅Sⱼ + i λ ∑_{plaquettes} (P - P⁻¹).
+```
+
+`P` moves the four spins of a plaquette around by one site: `(i, j)` → `(i+1, j)` → `(i+1, j+1)` → `(i, j+1)` → `(i, j)`.
+The other sign of `lambda` is the other direction. It gives the complex conjugate Hamiltonian, with the same energies.
+For `lambda != 0` the local energies are complex, so the PEPS needs complex tensors.
+"""
+function hamiltonian_CSL(hilbert, J1, J2, lambda; kwargs...)
+    Lx, Ly = size(hilbert)
+    # the operators are Pauli matrices, S⋅S = (XX + YY + ZZ)/4
+    tn_sum = QuantumNaturalGradient.TensorOperatorSum(hamiltonain_J1J2(J1/4, J2/4, Lx, Ly; kwargs...), hilbert)
+
+    # i λ (P - P⁻¹) with the indices (spins after, spins before)
+    chiral = zeros(ComplexF64, 2, 2, 2, 2, 2, 2, 2, 2)
+    for a in 1:2, b in 1:2, c in 1:2, d in 1:2
+        chiral[d, a, b, c, a, b, c, d] += im * lambda
+        chiral[b, c, d, a, a, b, c, d] -= im * lambda
     end
-    return P
-end
 
-function P_operator(hilbert, spins; P=nothing, factor=1)
-    # Generate the ITensor operator for a given set of spins.
-    if P === nothing
-        P = P_matrix(factor)
+    for i in 1:Lx-1, j in 1:Ly-1
+        sites = [col_major_site(x, y, Lx) for (x, y) in ((i, j), (i+1, j), (i+1, j+1), (i, j+1))]
+        push!(tn_sum.tensors, ITensor(chiral, [prime.(hilbert[sites]); hilbert[sites]]))
+        push!(tn_sum.sites, sort(sites)) # the order of the J1 and J2 terms, so that equal spin flips are contracted once
     end
-    inds = [hilbert[s]' for s in spins]  # use prime on physical indices
-    append!(inds, [hilbert[s] for s in spins])
-    return ITensor(P, inds)
-end
-
-function add_P_operators!(ham_op, hilbert, Lx, Ly, factor)
-    sites = Int[]
-    for i in 1:(Lx-1)
-        for j in 1:(Ly-1)
-            # Define the sites of the plaquette
-            push!(sites, i   + (j-1)*Lx)
-            push!(sites, i+1 + (j-1)*Lx)
-            push!(sites, i+1 + (j)*Lx)
-            push!(sites, i   + (j)*Lx)
-            # Create and add the operator
-            P_op = P_operator(hilbert, sites; factor=factor)
-            push!(ham_op.tensors, P_op)
-            push!(ham_op.sites, copy(sites))
-            empty!(sites)
-        end
-    end
-end
-
-function hamiltonain_CSL(hilbert, J1, J2, lambda; kwargs...)
-    ham_J1J2 = hamiltonain_J1J2(J1/4, J2/4, size(hilbert)...; kwargs...)
-
-    # Create the tensor operator for the Hamiltonian
-    tn_sum = QuantumNaturalGradient.TensorOperatorSum(ham_J1J2, hilbert)
-    
-    # Add P operators with both positive and negative imaginary factors
-    add_P_operators!(tn_sum, hilbert, size(hilbert)..., im * lambda)
-    add_P_operators!(tn_sum, hilbert, size(hilbert)..., -im * lambda)
     return tn_sum
 end
 
-function hamiltonian_hubbard(t, U, Lx, Ly)
+
+# ------------------------------------ Fermionic Hamiltonians ------------------------------------ #
+
+# Spinless fermions with hopping and interaction between neighbours. `sign_y(i)` is the sign of the hopping along y in row i.
+function _hubbard_terms(t, U, Lx, Ly, sign_y)
     ham_hubbard = ITensors.OpSum()
 
     for i in 1:Lx, j in 1:Ly
-        if j < Ly
+        for (neighbour, hopping) in (((i, j+1), t * sign_y(i)), ((i+1, j), t))
+            (neighbour[1] <= Lx && neighbour[2] <= Ly) || continue
             if t != 0
-                ham_hubbard .+= (-t, "Cdag", (i, j),   "C", (i, j+1))
-                ham_hubbard .+= (-t, "Cdag", (i, j+1), "C", (i, j))
+                ham_hubbard .+= (-hopping, "Cdag", (i, j),    "C", neighbour)
+                ham_hubbard .+= (-hopping, "Cdag", neighbour, "C", (i, j))
             end
-            # V (n_i - 1/2)(n_j - 1/2), constant dropped
-            ham_hubbard .+= ( U, "N", (i, j), "N", (i, j+1))
+            # U (n_i - 1/2)(n_j - 1/2), constant dropped
+            ham_hubbard .+= ( U, "N", (i, j), "N", neighbour)
             ham_hubbard .+= (-U/2, "N", (i, j))
-            ham_hubbard .+= (-U/2, "N", (i, j+1))
+            ham_hubbard .+= (-U/2, "N", neighbour)
         end
-
-        if i < Lx
-            if t != 0
-                ham_hubbard .+= (-t, "Cdag", (i, j),   "C", (i+1, j))
-                ham_hubbard .+= (-t, "Cdag", (i+1, j), "C", (i, j))
-            end
-            # V (n_i - 1/2)(n_j - 1/2), constant dropped
-            ham_hubbard .+= ( U, "N", (i, j), "N", (i+1, j))
-            ham_hubbard .+= (-U/2, "N", (i, j))
-            ham_hubbard .+= (-U/2, "N", (i+1, j))
-        end
-
     end
-    
+
     return ham_hubbard
 end
 
-function hamiltonian_hubbard_pi_flux_hopping(t, U, Lx, Ly)
-    ham_hubbard = ITensors.OpSum()
+"""
+    hamiltonian_hubbard(t, U, Lx, Ly; spinless=false)
 
-    for i in 1:Lx, j in 1:Ly
-        sign_y = (-1)^i   # Staggered sign for y-direction hopping
-        if j < Ly
-            if t != 0
-                ham_hubbard .+= (-t*sign_y, "Cdag", (i, j),   "C", (i, j+1))
-                ham_hubbard .+= (-t*sign_y, "Cdag", (i, j+1), "C", (i, j))
-            end
-            # V (n_i - 1/2)(n_j - 1/2), constant dropped
-            ham_hubbard .+= ( U, "N", (i, j), "N", (i, j+1))
-            ham_hubbard .+= (-U/2, "N", (i, j))
-            ham_hubbard .+= (-U/2, "N", (i, j+1))
-        end
+Create the Hamiltonian of spinless fermions on an `Lx × Ly` square lattice with open boundaries, with the hopping `t` and
+the interaction `U` between neighbours:
 
-        if i < Lx
-            if t != 0
-                ham_hubbard .+= (-t, "Cdag", (i, j),   "C", (i+1, j))
-                ham_hubbard .+= (-t, "Cdag", (i+1, j), "C", (i, j))
-            end
-            # V (n_i - 1/2)(n_j - 1/2), constant dropped
-            ham_hubbard .+= ( U, "N", (i, j), "N", (i+1, j))
-            ham_hubbard .+= (-U/2, "N", (i, j))
-            ham_hubbard .+= (-U/2, "N", (i+1, j))
-        end
+```math
+H = -t ∑_{⟨i,j⟩} (c†_i c_j + h.c.) + U ∑_{⟨i,j⟩} (n_i - 1/2)(n_j - 1/2)
+```
 
+The constant of the interaction is dropped. `c†_i` and `c_i` create and annihilate a fermion at site `i`, `n_i` is the
+number operator.
+
+The keyword `spinless` means the opposite of its name: the default `false` gives the spinless fermions above. `true` stands
+for the model with spin, which is not implemented: it logs an error and returns an empty `OpSum`.
+"""
+function hamiltonian_hubbard(t, U, Lx, Ly; spinless=false)
+    if spinless
+        @error "Spinful Hubbard model is not implemented yet."
+        return ITensors.OpSum()
     end
-    
-    return ham_hubbard
+    return _hubbard_terms(t, U, Lx, Ly, i -> 1)
 end
+
+# same as hamiltonian_hubbard, but the hopping along y changes its sign from row to row: flux π through every plaquette
+hamiltonian_hubbard_pi_flux_hopping(t, U, Lx, Ly) = _hubbard_terms(t, U, Lx, Ly, i -> (-1)^i)
 
 # total number operator
 function build_Ntot_op(Lx::Int, Ly::Int)

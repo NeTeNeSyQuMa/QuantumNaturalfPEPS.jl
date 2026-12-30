@@ -1,40 +1,41 @@
-function get_Ok(peps::AbstractPEPS, env_top::Vector{Environment}, env_down::Vector{Environment}, logψ::Number, h_envs_r, h_envs_l, i::Int, j::Int)
-    ok_tensor = 1
-    f = 0
-    if j != size(peps, 2)
-        ok_tensor *= h_envs_r[i,j]
-    end
-    if i != 1
-        ok_tensor *= env_top[i-1].env[j]
-        f += env_top[i-1].f
-    end
-    if i != size(peps, 1)
-        ok_tensor *= env_down[end-i+1].env[j]
-        f += env_down[end-i+1].f
-    end
-    if j != 1
-        ok_tensor *= h_envs_l[i,j-1]
-    end
+function get_Ok(peps::AbstractPEPS, env_top::Vector{Environment}, env_down::Vector{Environment}, logψ::Number, h_envs_r, h_envs_l, i::Int, j::Int,
+                arrays=get_arrays(peps, env_top, env_down))
+    Lx, Ly = size(peps)
+    right = j == Ly ? ones(eltype(peps), 1, 1) : h_envs_r[i, j]
+    left = j == 1 ? ones(eltype(peps), 1, 1) : h_envs_l[i, j-1]
+    f = (i == 1 ? 0 : env_top[i-1].f) + (i == Lx ? 0 : env_down[end-i+1].f)
     g = exp(f - logψ)
     # if the tensor is real, we only want the real part of the gradient
-    if isreal(ok_tensor) 
-        g = real(g)
+    ok_array = contract_around(arrays.above[i][j], arrays.below[i][j], right, left) .* (eltype(peps) <: Real ? real(g) : g)
+    return itensor(ok_array, reduce(vcat, arrays.legs[i, j][[1, 3, 2, 4]])) # up, right, left, down
+end
+
+# Everything around one tensor of the PEPS: boundaries above and below it, environments right and left. The result has the legs (up and right, left and down).
+function contract_around(above, below, right, left)
+    # First the right with the top environment and the left with the bottom one, then both halves. With bond dimension χ of the
+    # environments this costs χ^3 D^2 + χ^2 D^4, one tensor after the other costs χ^3 D^3 + χ^2 D^4.
+    right_top = reshape(above, :, size(above, 3)) * reshape(right, size(above, 3), :)
+    left_bottom = reshape(left, :, size(below, 1)) * reshape(below, size(below, 1), :)
+    # both with the legs (left bond above, two legs of the tensor, right bond below)
+    right_top, left_bottom = reshape.((right_top, left_bottom), size(above, 1), :, size(below, 3))
+    around = zeros(eltype(right_top), size(right_top, 2), size(left_bottom, 2)) # not eltype(above): the tensors can have different number types
+    for k in axes(right_top, 3)
+        @views mul!(around, transpose(right_top[:, :, k]), left_bottom[:, :, k], true, true)
     end
-    
-    ok_tensor *= g
-    @assert eltype(ok_tensor) === eltype(peps) "The gradient is $(eltype(ok_tensor)) but the PEPS is $(eltype(peps))"
-    return ok_tensor
+    return around
 end
 
 
 # calculates the gradient: d(<ψ|S>)/d(Θ) / <ψ|S>
 function get_Ok(peps::AbstractPEPS, env_top::Vector{Environment}, env_down::Vector{Environment}, S::Matrix{Int64}, logψ::Number;
-                trial_state::AbstractTrialState=IdentityState(dim(siteinds(peps)[1])), h_envs_r=nothing, h_envs_l=nothing, Ok=nothing, mask=peps.mask)
+                trial_state::AbstractTrialState=IdentityState(dim(siteinds(peps)[1])), h_envs_r=nothing, h_envs_l=nothing, Ok=nothing, mask=peps.mask,
+                arrays=get_arrays(peps, env_top, env_down))
     if Ok === nothing
-        Ok = Vector{eltype(peps)}(undef, length(peps) + length(Parameters(trial_state)))
+        Ok = Vector{eltype(peps)}(undef, length(peps) + nr_log_derivatives(trial_state))
     end
+    length(Ok) == length(peps) + nr_log_derivatives(trial_state) || throw(DimensionMismatch("Ok has $(length(Ok)) entries"))
     if h_envs_r === nothing || h_envs_l === nothing
-        h_envs_r, h_envs_l = get_all_horizontal_envs(peps, env_top, env_down, S) # computes the horizontal environments of the already sampled peps
+        h_envs_r, h_envs_l = get_all_horizontal_envs(peps, env_top, env_down, S; arrays) # computes the horizontal environments of the already sampled peps
     end
 
     pos = 1
@@ -42,7 +43,7 @@ function get_Ok(peps::AbstractPEPS, env_top::Vector{Environment}, env_down::Vect
     
     for j in 1:size(peps, 2), i in 1:size(peps, 1) # use column major ordering of PEPS here
         if mask[i,j] != 0
-            ok_tensor = get_Ok(peps, env_top, env_down, logψ, h_envs_r, h_envs_l, i, j)
+            ok_tensor = get_Ok(peps, env_top, env_down, logψ, h_envs_r, h_envs_l, i, j, arrays)
             # lastly we reshape the tensor to a vector to obtain the gradient
             shift = prod(dim.(inds(ok_tensor)))
             loc_dim = dim(siteind(peps, i,j))
@@ -78,90 +79,33 @@ end
 
 get_Ok(::FrozenTrialState, ::Matrix{Int64}, Ok) = Ok
 
-function get_Ok(
-    trial_state::FixedGutzwillerProjectedState,
-    ::Matrix{Int64},
-    Ok,
-)
-    return Ok
-end
-
 """
-    get_Ok(trial_state::GaussianState, S::Matrix{Int64}, Ok)
+    get_Ok(state::Union{GaussianState,GaussianSuperposition,GutzwillerProjectedState}, S::Matrix{Int64}, Ok)
 
-Calculates the gradient of the log-amplitude Ok_j = ∂η ln(S_j) for a given GaussianState with variational parameters `trial_state.η` and sample `S`.
+Writes the log-derivatives `∂ log(amplitude) / ∂ηᵢ` of the sample `S` with respect to the parameters of the state into the
+last entries of `Ok` (see [`log_gradient`](@ref)) and returns `Ok`.
 
-It is calculated according to the formula:
-```
-Oⱼ,ᵢ(η) = ∂η ln(Sⱼ(η)) = 0.25 * Tr[Fⱼ⁻¹(η) Γ⁻¹(η) ∂ηᵢ(Γ(η)) Γ⁻¹(η)]
-```
-
-For pure Gaussian states: `Γ⁻¹ = -Γ` and the formula can be simplified to:
-```
-Oⱼ,ᵢ(η) = ∂η ln(Sⱼ(η)) = 0.25 * Tr[Fⱼ⁻¹(η) ∂ηᵢ Γ(η)]
-```
-
-where `Fⱼ = Mⱼ - Γ⁻¹` and `Mⱼ` is the matrix for the occupation projector to the configuration `j`.
-
+A real `Ok` (a real PEPS, or a Gaussian state alone with a real Hamiltonian) takes the real parts. This needs log-derivatives
+that are real up to rounding (`REAL_GRADIENT_TOLERANCE`); otherwise an error says what to do. A Gutzwiller projected state
+with a real Hamiltonian in the particle-hole picture (`ParticleHoleParent{Float64}`) is not tested: if a parameter has an
+imaginary derivative of the Hamiltonian there (a parameter on an imaginary hopping that stands at exactly zero), its
+log-derivative is lost. Complex parameters are always tested.
 """
-function get_Ok(trial_state::GaussianState, S::Matrix{Int64}, Ok)
-    trial_state.cache_gradients || throw(ArgumentError(
-        "Gaussian covariance-gradient caching is disabled for this state; " *
-        "construct it with cache_gradients=true on a system small enough for " *
-        "the dense gradient cache",
-    ))
-    η_idx = size(Ok, 1) - length(trial_state.η) # start index for the variational parameters of the trial state
-    occ_string = collect(vec(S))
-    N = length(occ_string)
-
-    slater_loggrad_cache = trial_state.slater_loggrad_cache
-    Γ = trial_state.Γ
-
-    is_pure = Γ * Γ ≈ -I/4
-
-    # Build matrix M_j to occupation projector to configuration S_j
-    M_j = build_occ_projector_matrix(to_occ_dict(occ_string), N)
-
-    F_j = begin
-        tmp = similar(Γ)
-        # factor of 2 is needed as in our convention we have Γ² = -I/4
-        if is_pure # Fⱼ = Mⱼ + Γ
-            tmp .= 2*Γ
-            tmp .+= M_j
-        else # Fⱼ = Mⱼ - Γ⁻¹
-            tmp .= M_j
-            tmp .-= inv(2*Γ)
-        end
-        tmp
+function get_Ok(state::Union{GaussianState,GaussianSuperposition,GutzwillerProjectedState}, S::Matrix{Int64}, Ok)
+    gradient = log_gradient(state, S)
+    is_real_state = state isa GutzwillerProjectedState && state.parent isa ParticleHoleParent{Float64} && eltype(state.η) <: Real
+    if eltype(Ok) <: Real && !is_real_state
+        # The log-derivatives are computed with complex numbers, so they are real up to rounding at best. Imaginary parts
+        # that are exactly zero pass in any case.
+        largest_imaginary = _largest_entry(imag.(gradient))
+        tolerance = REAL_GRADIENT_TOLERANCE * max(1.0, _largest_entry(gradient))
+        largest_imaginary == 0 || largest_imaginary <= tolerance || throw(ArgumentError(
+            "the log-derivatives of the state are complex (largest imaginary part $largest_imaginary): they do not fit " *
+            "into a real gradient. A complex PEPS is needed, and then complex parameters (η=complex(η), with a builder of the " *
+            "form K + K')",
+        ))
     end
-
-    # check=false for speedup as it doesnt check for singularities then
-    F_fac = lu!(F_j; check=false)
-    invΓ = is_pure ? nothing : inv(lu!(copy(Γ); check=false))
-
-    X = similar(slater_loggrad_cache.dΓs[1])
-    for i in eachindex(trial_state.η)
-        dΓ = slater_loggrad_cache.dΓs[i] # ∂ηᵢ Γ
-
-        if is_pure
-            # =========================================================================
-            # O_k = 0.25 * Tr(F_j⁻¹ dΓ_k )
-            # =========================================================================
-
-            # Solve: F_j X = dΓ, so X = F_j⁻¹ dΓ
-            ldiv!(X, F_fac, dΓ)
-            Ok[η_idx + i] = real(0.25 * tr(X))
-        else
-            # =========================================================================
-            # O_k = 0.25 * Tr(F_j⁻¹ Γ⁻¹ dΓ_k Γ⁻¹)
-            # =========================================================================
-
-            # solve F_j X = Y, with Y = Γ⁻¹ * dΓ * Γ⁻¹
-            ldiv!(X, F_fac, invΓ * dΓ * invΓ)
-            Ok[η_idx + i] = real(0.25 * tr(X))
-        end
-    end
-
+    Ok[end-length(gradient)+1:end] .= eltype(Ok) <: Real ? real.(gradient) : gradient
     return Ok
 end
 

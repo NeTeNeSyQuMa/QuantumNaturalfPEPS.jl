@@ -2,7 +2,17 @@ using Test
 using LinearAlgebra
 using QuantumNaturalfPEPS
 
+#= 
+    This test file checks if the fixed Sz optimization of the fermionic Gaussian state works correctly.
+=#
+
 @testset "Fixed Sz sector" begin
+    # the Sz of the flavours, written out: the first flavour of a site is the largest Sz
+    @testset "Sz of the flavours" begin
+        @test QuantumNaturalfPEPS.sz_per_mode(4, 2) == [1 / 2, -1 / 2, 1 / 2, -1 / 2]
+        @test QuantumNaturalfPEPS.sz_per_mode(6, 3) == [1, 0, -1, 1, 0, -1]
+    end
+
     @testset "Parton indexing" begin
         Lx, Ly = 2,2
         L = Lx * Ly
@@ -62,6 +72,20 @@ using QuantumNaturalfPEPS
         end
 
     end
+end
+
+# The matrices of the annihilation operators in the Fock space. The basis states are the configurations
+# digits(i, base=2, pad=N). An operator gets the sign -1 from every occupied mode before its own.
+function annihilation_operators(N)
+    empty_mode, sign, annihilate = [1.0 0.0; 0.0 1.0], [1.0 0.0; 0.0 -1.0], [0.0 1.0; 0.0 0.0]
+    return [reduce(kron, [k > m ? empty_mode : k == m ? annihilate : sign for k in N:-1:1]) for m in 1:N]
+end
+
+# the many-body Hamiltonian 1/2 Ψ† H_BdG Ψ with Ψ = (f_1, ..., f_N, f†_1, ..., f†_N)
+function many_body_hamiltonian(H_BdG)
+    f = annihilation_operators(size(H_BdG, 1) ÷ 2)
+    Ψ = vcat(f, transpose.(f))
+    return Hermitian(sum(H_BdG[a, b] / 2 * transpose(Ψ[a]) * Ψ[b] for a in eachindex(Ψ), b in eachindex(Ψ) if H_BdG[a, b] != 0))
 end
 
 # checks if the BdG Hamiltonian preserves Sz
@@ -133,7 +157,7 @@ end
     hopping bandwidth) separates the flavour bands, so the ground state fills every mode of that one
     flavour and nothing else. With no pairing the state is a Slater determinant, so every occupation is
     exactly 0 or 1 and the whole state is known in closed form -- which makes this the case that pins
-    the sector selection independently of the Bloch-Messiah / pfaffian machinery.
+    the sector selection independently of the pfaffian machinery.
 =#
 @testset "hopping only: fully polarized ground state (analytic)" begin
     QNF = QuantumNaturalfPEPS
@@ -206,8 +230,8 @@ end
 #=
     Physical test case 2: hopping AND pairing, both switched on.
 
-    With pairing the occupations are fractional and the amplitudes go through the Bloch-Messiah /
-    pfaffian path, so this exercises the machinery end to end. Uniform η is included deliberately: it
+    With pairing the occupations are fractional and the amplitudes are pfaffians, so this exercises the
+    machinery end to end. Uniform η is included deliberately: it
     is the fully spin-degenerate mean field, i.e. the one that fails without the Sz alignment of the
     degenerate Bogoliubov multiplets, and it is where an optimization starts.
 =#
@@ -231,34 +255,98 @@ end
                     Sz_op = QNF.sz_operator_BdG(N, nf)
                     @test norm(Hm * Sz_op - Sz_op * Hm, Inf) < 1e-12 # commutes with Sz
 
-                    n_reachable = 0
+                    configurations = [digits(i, base=2, pad=N) for i in 0:2^N-1]
+                    Sz = [dot(QNF.sz_per_mode(N, nf), c) for c in configurations]
+                    parity = [sum(c) % 2 for c in configurations]
+                    H = nf == 2 ? many_body_hamiltonian(Hm) : nothing # for S = 1 the Fock space is too large for dense matrices
+
                     for ps in (0, 1), tSz in (-S*L):0.5:(S*L)
-                        local GS
-                        try
-                            GS = QNF.GaussianState(H_func, N; η=η, parity_sector=ps,
-                                                   target_Sz=tSz, n_flavours=nf)
-                        catch err
-                            # not every (Sz, parity) pair exists; it has to say so rather than
-                            # silently hand back a state from a different sector
-                            err isa ArgumentError || rethrow()
+                        build_state() = QNF.GaussianState(H_func, N; η=η, parity_sector=ps, target_Sz=tSz, n_flavours=nf)
+                        # not every (Sz, parity) pair exists. Exactly those without any configuration must be refused.
+                        sector = findall((Sz .== tSz) .& (parity .== ps))
+                        if isempty(sector)
+                            @test_throws ArgumentError build_state()
                             continue
                         end
-                        n_reachable += 1
-                        configs() = (digits(i, base=2, pad=N) for i in 0:(2^N - 1))
+                        GS = build_state()
+                        amplitudes = [QNF.get_amplitude(GS, c) for c in configurations]
+                        probabilities = [QNF.get_prob(GS, c) for c in configurations]
 
-                        @test isapprox(QNF.get_Sz_from_Γ(GS), tSz; atol=1e-9)   # requested sector
-                        @test QNF.getParity(GS.Γ) == ps                         # requested parity
-                        @test isapprox(sum(QNF.get_prob(GS, c) for c in configs()), 1.0; atol=1e-9) # normalization correct
-                        @test isapprox(sum(abs2(QNF.get_amplitude(GS, c)) for c in configs()), 1.0; atol=1e-9) # normalization correct
-                        @test maximum(abs(QNF.get_prob(GS, c) - abs2(QNF.get_amplitude(GS, c))) for c in configs()) < 1e-9 # probabilities and amplitudes consistent
+                        @test isapprox(QNF.get_Sz_from_Γ(GS), tSz; atol=1e-11)       # requested sector
+                        @test QNF.getParity(GS.Γ) == ps                             # requested parity
+                        @test isapprox(sum(probabilities), 1; atol=1e-11)           # normalization correct
+                        @test isapprox(sum(abs2, amplitudes[sector]), 1; atol=1e-11) # normalization correct, only this sector
+                        @test maximum(abs, probabilities .- abs2.(amplitudes)) < 1e-11 # probabilities and amplitudes consistent
+                        # the lowest state of the sector
+                        isnothing(H) || @test isapprox(real(dot(amplitudes, H * amplitudes)), eigmin(Hermitian(H[sector, sector])); atol=1e-11)
                     end
-                    @test n_reachable > 0 # at least one Sz sector must be reachable for any η
 
                     # a target far outside the reachable range must raise, not clamp
                     @test_throws ArgumentError QNF.GaussianState(H_func, N; η=η, parity_sector=0,
                                                                   target_Sz=S * L + 5, n_flavours=nf)
                 end
             end
+        end
+    end
+end;
+
+#=
+    Physical test case 3: zero modes.
+
+    Uniform hopping without a chemical potential has modes at zero energy. The energy does not say which of them are
+    filled, so a state is free to fill mixtures of different flavours, which have no definite Sz. All three cases below
+    once failed for this reason. Their zero modes are ordinary orbitals without pairing, modes that carry a spin with
+    pairing, and for S=1 in addition Majorana modes, because the flavour with Sz = 0 is its own partner.
+
+    The reference is the exact many-body Hamiltonian in the Fock space of all modes. It says which sectors of Sz and
+    parity exist and what their lowest energy is.
+=#
+@testset "zero modes: lowest state of every Sz sector (exact)" begin
+    QNF = QuantumNaturalfPEPS
+
+    cases = (
+        # the two zero modes of every flavour are split by the size of rounding errors
+        (name="S=1/2, hopping only", Lx=2, Ly=2, nf=2, pairing=0.0, splitting=1e-12, n_zero_modes=4),
+        (name="S=1/2, hopping + pairing", Lx=2, Ly=2, nf=2, pairing=0.5, splitting=0.0, n_zero_modes=4),
+        (name="S=1, hopping + pairing", Lx=3, Ly=1, nf=3, pairing=0.5, splitting=0.0, n_zero_modes=3),
+    )
+    @testset "$(case.name)" for case in cases
+        (; Lx, Ly, nf, pairing, splitting, n_zero_modes) = case
+        L = Lx * Ly
+        N = nf * L
+        S = (nf - 1) / 2
+        H_func(θ, n) = QNF.build_general_H_BdG_2D_NN_fixed_Sz(θ, Lx, Ly, nf)
+
+        # the parameters are the chemical potentials, then the hoppings and then the pairings of all bonds
+        n_bonds = nf * (QNF.get_max_num_hopping_x_NN(Lx, Ly) + QNF.get_max_num_hopping_y_NN(Lx, Ly))
+        η = vcat(zeros(N), fill(-1.0, n_bonds), fill(pairing, n_bonds))
+        η[1:nf] .= splitting           # all flavours of the first site
+        η[N-nf+1:N] .= splitting / 2   # all flavours of the last site
+
+        H_BdG = H_func(η, N)
+        @test count(abs.(eigvals(H_BdG)) .< 1e-10) == 2 * n_zero_modes # every mode has the two levels ±E
+
+        H = many_body_hamiltonian(H_BdG)
+        configurations = [digits(i, base=2, pad=N) for i in 0:2^N-1]
+        Sz = [dot(QNF.sz_per_mode(N, nf), c) for c in configurations]
+        parity = [sum(c) % 2 for c in configurations]
+
+        for ps in (0, 1), target_Sz in (-S*L):0.5:(S*L)
+            sector = findall((Sz .== target_Sz) .& (parity .== ps))
+            build_state() = QNF.GaussianState(H_func, N; η, parity_sector=ps, target_Sz, n_flavours=nf)
+            if isempty(sector)
+                @test_throws ArgumentError build_state()
+                continue
+            end
+            GS = build_state()
+            amplitudes = [QNF.get_amplitude(GS, c) for c in configurations]
+            probabilities = [QNF.get_prob(GS, c) for c in configurations]
+            lowest_energy = eigmin(Hermitian(H[sector, sector]))
+
+            @test isapprox(norm(amplitudes), 1; atol=1e-10)
+            @test isapprox(sum(abs2, amplitudes[sector]), 1; atol=1e-10)                  # only this sector
+            @test isapprox(real(dot(amplitudes, H * amplitudes)), lowest_energy; atol=1e-10) # its lowest state
+            @test maximum(abs, probabilities .- abs2.(amplitudes)) < 1e-10
         end
     end
 end;

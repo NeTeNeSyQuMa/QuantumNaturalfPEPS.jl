@@ -13,7 +13,7 @@ mutable struct Environment
     Environment(env; kwargs...) = Environment(env, 0.; kwargs...)
 end
 convert_eltype(::Type{S}, t::ITensor) where S = itensor(S.(t.tensor))
-Environment(::Type{S}, env::Environment) where S = Environment(convert_eltype.(S, env.env), S(env.f); normalize=false)
+Environment(::Type{S}, env::Environment) where S = Environment(convert_eltype.(S, env.env), real(S)(env.f); normalize=false)
 
 
 Base.getindex(env::Environment, i::Int) = env.env[i]
@@ -55,12 +55,13 @@ function get_logψ_and_envs(peps::AbstractPEPS, S::Array{Int64,2}, env_top=Array
         # if env_top is given and the bond dimension is sufficient, we do not need to calculate it again
         overwrite = !(isassigned(env_top, Lx-1) && maxlinkdim(env_top[Lx-1].env) >= peps.contract_dim)   
     end
+    first_row = overwrite === false ? Lx : Int(overwrite) # `overwrite` can be a row: env_top is right above it
     
     env_down = Array{Environment}(undef, size(peps, 1) - 1)
 
     peps_projected = get_projected(peps, S)
     
-    if overwrite
+    if first_row <= 1
         env_top[1] = generate_env_row(peps_projected[1, :], peps.contract_dim; alg, cutoff=peps.contract_cutoff)
     end
     env_down[1] = generate_env_row(peps_projected[Lx, :], peps.contract_dim; alg, cutoff=peps.contract_cutoff)
@@ -68,7 +69,7 @@ function get_logψ_and_envs(peps::AbstractPEPS, S::Array{Int64,2}, env_top=Array
     # for every row we calculate the environments once from the top down and once from the bottom up
     for i in 2:Lx-1
         i_prime = Lx+1-i 
-        if overwrite
+        if first_row <= i
             env_top[i] = generate_env_row(peps_projected[i, :], peps.contract_dim; env_row_above=env_top[i-1], alg, cutoff=peps.contract_cutoff)
         end
         env_down[i] = generate_env_row(peps_projected[i_prime, :], peps.contract_dim; env_row_above=env_down[i-1], alg, cutoff=peps.contract_cutoff)
@@ -88,9 +89,9 @@ end
 function generate_env_row(peps_projected, contract_dim; env_row_above=nothing, alg="densitymatrix", cutoff=1e-13)
     norm_shift = 0
     if env_row_above === nothing
-        peps_projected = MPS(peps_projected)
+        peps_projected = MPS(copy.(peps_projected)) # the environment is normalized in place, the projected tensors stay as they are
     else
-        peps_projected = contract(MPO(peps_projected), env_row_above.env; maxdim=contract_dim, alg, cutoff)
+        peps_projected = contract_row(MPO(peps_projected), env_row_above.env; maxdim=contract_dim, alg, cutoff)
         norm_shift = env_row_above.f
     end
 
@@ -100,7 +101,8 @@ end
 function get_logψ(env_top::Vector{Environment}, env_down::Vector{Environment}; pos=max(length(env_top)÷2, 1)) # max: on a two-row lattice length(env_top)÷2 would be 0
     #ψS = contract(env_top[pos].env.*env_down[end-pos+1].env)[1]
     #logψS = log(Complex(ψS))
-    logψS = _log_or_not_dot(env_top[pos].env, env_down[end-pos+1].env, true; dag=false)
+    # the dot renames the link indices of its first MPS in place, and several threads may share env_top: copy it
+    logψS = _log_or_not_dot(copy(env_top[pos].env), env_down[end-pos+1].env, true; dag=false)
     return logψS + env_top[pos].f + env_down[end-pos+1].f
 end
 
@@ -137,165 +139,69 @@ function logψ_exact(peps, sample)
     return log(Complex(con))
 end
 
-function get_all_horizontal_envs(peps::AbstractPEPS, env_top::Vector{Environment}, env_down::Vector{Environment}, S::Matrix{Int64},
-                                 all_horizontal_envs_r::Array{ITensor}=Array{ITensor}(undef, size(peps, 1), size(peps, 2)-1),
-                                 all_horizontal_envs_l::Array{ITensor}=Array{ITensor}(undef, size(peps, 1), size(peps, 2)-1))
-    for i in 1:size(peps, 1)
-        view_r = @view all_horizontal_envs_r[i, :]
-        view_l = @view all_horizontal_envs_l[i, :]
-        get_horizontal_envs!(peps, env_top, env_down, S, i, view_r, view_l)
-    end
-    return all_horizontal_envs_r, all_horizontal_envs_l
+# From here on the tensors are plain arrays with a fixed order of the legs. A leg over the edge of the lattice has the size 1.
+
+# The network around a configuration: sites[i, j] is a tensor of the PEPS with the legs (up, left, right, down, spin),
+# above[i][j] and below[i][j] are tensors of the boundaries above and below row i with the legs (left bond, leg to the PEPS, right bond),
+# legs[i, j] are the indices of the tensor (i, j): one list for each of up, left, right, down.
+# The functions below make them again if they do not get them as `arrays`.
+function get_arrays(peps::AbstractPEPS, env_top::Vector{Environment}, env_down::Vector{Environment})
+    Lx, Ly = size(peps)
+    # both sites of a bond must have its indices in the same order: always the one of the site that is above or left
+    bond(a, b) = checkbounds(Bool, peps.tensors, b...) ? commoninds(peps[min(a, b)...], peps[max(a, b)...]) : Index{Int}[]
+    legs = [[bond((i, j), next) for next in ((i-1, j), (i, j-1), (i, j+1), (i+1, j))] for i in 1:Lx, j in 1:Ly]
+    sites = [as_array(peps[i, j], legs[i, j]..., [siteind(peps, i, j)]) for i in 1:Lx, j in 1:Ly]
+    boundary((; env), open_legs) = [as_array(env[j], row_bonds(env, j-1), open_legs[j], row_bonds(env, j)) for j in 1:Ly]
+    edge = fill(ones(eltype(peps), 1, 1, 1), Ly)
+    above = [i == 1 ? edge : boundary(env_top[i-1], first.(legs[i, :])) for i in 1:Lx]
+    below = [i == Lx ? edge : boundary(env_down[Lx-i], last.(legs[i, :])) for i in 1:Lx]
+    return (; legs, sites, above, below)
 end
+at_spin(site, s) = @view site[:, :, :, :, s+1]
+# left and right exchanged
+mirror(boundary::AbstractArray{<:Number,3}) = permutedims(boundary, (3, 2, 1))
+mirror(site::AbstractArray{<:Number,4}) = permutedims(site, (1, 3, 2, 4))
 
-function get_horizontal_envs(peps::AbstractPEPS, env_top::Vector{Environment}, env_down::Vector{Environment}, S::Matrix{Int64}, i::Int64, horizontal_envs_r=Matrix{ITensor}(undef, size(peps, 2)-1), horizontal_envs_l=Matrix{ITensor}(undef, size(peps, 2)-1))
-    get_horizontal_envs!(peps, env_top, env_down, S,i ,horizontal_envs_r, horizontal_envs_l)
-    return horizontal_envs_r, horizontal_envs_l
-end
+# environments left and right of every site in its row, as matrices [row, column]
+get_all_horizontal_envs(peps::AbstractPEPS, env_top::Vector{Environment}, env_down::Vector{Environment}, S::Matrix{Int64}; kwargs...) =
+    get_strip_envs(peps, env_top, env_down, S, 1; kwargs...)
 
-# this function computes the horizontal environments for a given row
-function get_horizontal_envs!(peps::AbstractPEPS, env_top::Vector{Environment}, env_down::Vector{Environment}, S::Matrix{Int64}, i::Int64, horizontal_envs_r, horizontal_envs_l)
-    peps_i = get_projected(peps, S, i, :)    #contract the row with S
-    
-    # now we loop through every site and compute the environments (once from the right and once from the left) by MPO-MPS contraction.
-    if i == 1
-        contract_recursiv!(horizontal_envs_r, peps_i, env_down[end].env)
-        contract_recursiv!(horizontal_envs_l, peps_i, env_down[end].env, right_to_left=false)
-    elseif i == size(peps, 1)
-        contract_recursiv!(horizontal_envs_r, peps_i, env_top[end].env)
-        contract_recursiv!(horizontal_envs_l, peps_i, env_top[end].env, right_to_left=false)
-    else
-        contract_recursiv!(horizontal_envs_r, env_top[i-1].env, peps_i; c=env_down[end-i+1].env)
-        contract_recursiv!(horizontal_envs_l, env_top[i-1].env, peps_i; c=env_down[end-i+1].env, right_to_left=false)
-    end
-end
+# the same for every pair of neighbouring rows, as matrices [upper row, column]
+get_all_4b_envs(peps::AbstractPEPS, env_top::Vector{Environment}, env_down::Vector{Environment}, S::Matrix{Int64}; kwargs...) =
+    get_strip_envs(peps, env_top, env_down, S, 2; kwargs...)
 
-function contract_recursiv!(h_envs, a, b; c=ones(eltype(a[1]), length(a)), d=ones(eltype(a[1]), length(a)), right_to_left=true)
-    if right_to_left
-        h_envs[end] = a[end]*b[end]*c[end]*d[end]
-        for j in length(a)-1:-1:2
-            h_envs[j-1] = h_envs[j]*a[j]*b[j]*c[j]*d[j]
-        end
-    else
-        h_envs[1] = a[1]*b[1]*c[1]*d[1]
-        for j in 2:length(a)-1
-            h_envs[j] = h_envs[j-1]*a[j]*b[j]*c[j]*d[j]
-        end
-    end
-end
-
-function _contract_strip_column(layers, column)
-    contracted = layers[1][column]
-    for layer in @view layers[2:end]
-        contracted = contracted * layer[column]
-    end
-    return contracted
-end
-
-function _contract_strip_recursiv!(horizontal_envs, layers; right_to_left=true)
-    number_of_columns = length(layers[1])
-    all(length(layer) == number_of_columns for layer in layers) || throw(
-        DimensionMismatch("all strip layers must have the same number of columns"),
-    )
-    length(horizontal_envs) == number_of_columns - 1 || throw(
-        DimensionMismatch(
-            "a $number_of_columns-column strip requires " *
-            "$(number_of_columns - 1) horizontal environments",
-        ),
-    )
-
-    if right_to_left
-        horizontal_envs[end] = _contract_strip_column(layers, number_of_columns)
-        for column in number_of_columns-1:-1:2
-            horizontal_envs[column-1] =
-                horizontal_envs[column] * _contract_strip_column(layers, column)
-        end
-    else
-        horizontal_envs[1] = _contract_strip_column(layers, 1)
-        for column in 2:number_of_columns-1
-            horizontal_envs[column] =
-                horizontal_envs[column-1] * _contract_strip_column(layers, column)
+# Environments of all strips of `nr_rows` neighbouring rows, as matrices [first row, column]:
+# envs_r[i, j] contains the columns j+1, ..., Ly and envs_l[i, j] the columns 1, ..., j. Their legs as matrices:
+# (bond of the boundary above and the bonds of all rows, bond of the boundary below)
+function get_strip_envs(peps::AbstractPEPS, env_top::Vector{Environment}, env_down::Vector{Environment}, S::Matrix{Int64}, nr_rows::Int;
+                        arrays=get_arrays(peps, env_top, env_down))
+    (; sites, above, below) = arrays
+    Ly = size(peps, 2)
+    envs_r = Matrix{Matrix{eltype(peps)}}(undef, size(peps, 1)-nr_rows+1, Ly-1)
+    envs_l = similar(envs_r)
+    for i in axes(envs_r, 1)
+        rows = i:i+nr_rows-1
+        tensors(j) = at_spin.(sites[rows, j], S[rows, j])
+        right = left = ones(eltype(peps), 1, 1)
+        for j in 1:Ly-1
+            envs_l[i, j] = left = contract_column(left, mirror(above[i][j]), tensors(j), mirror(below[last(rows)][j]))
+            envs_r[i, Ly-j] = right = contract_column(right, above[i][Ly-j+1], mirror.(tensors(Ly-j+1)), below[last(rows)][Ly-j+1])
         end
     end
-    return horizontal_envs
+    return envs_r, envs_l
 end
 
-"""
-    get_strip_envs(peps, env_top, env_down, sample, first_row, row_count)
-
-Construct left and right contraction environments for a contiguous strip of
-projected PEPS rows. Rows outside the strip are represented by the precomputed
-top and bottom boundary MPS environments. The resulting environments permit
-local flipped-amplitude contractions spanning more than two rows without
-contracting the complete PEPS.
-"""
-function get_strip_envs(
-    peps::AbstractPEPS,
-    env_top::Vector{Environment},
-    env_down::Vector{Environment},
-    sample::Matrix{Int64},
-    first_row::Integer,
-    row_count::Integer,
-)
-    number_of_rows, number_of_columns = size(peps)
-    row_count > 0 || throw(ArgumentError("row_count must be positive"))
-    last_row = first_row + row_count - 1
-    1 <= first_row <= last_row <= number_of_rows || throw(BoundsError(
-        peps,
-        (first_row:last_row, :),
-    ))
-    number_of_columns >= 2 || throw(ArgumentError(
-        "strip environments require at least two PEPS columns",
-    ))
-
-    layers = Any[]
-    if first_row > 1
-        push!(layers, env_top[first_row-1].env)
+# Contracts `env` with one column of a strip: boundary above, the PEPS tensors of the rows, boundary below. "Near" is the side of `env`:
+# the boundaries have the legs (far bond, leg to the PEPS, near bond), the tensors (up, near bond, far bond, down).
+# `env` comes first: every intermediate tensor then has the open bonds of one side only,
+# a column contracted on its own has those of both sides.
+function contract_column(env, above, tensors, below)
+    far = size(above, 1) # all far bonds so far. They come first in X, then the leg down to the next tensor and its near bond
+    X = reshape(above, :, size(above, 3)) * reshape(env, size(above, 3), :)
+    for tensor in tensors
+        up, near, next, down = size(tensor)
+        X = multiply_layers(reshape(X, far, up * near, :), reshape(tensor, up * near, next * down))
+        far *= next
     end
-    for row in first_row:last_row
-        push!(layers, get_projected(peps, sample, row, :))
-    end
-    if last_row < number_of_rows
-        push!(layers, env_down[number_of_rows-last_row].env)
-    end
-
-    right = Vector{ITensor}(undef, number_of_columns - 1)
-    left = similar(right)
-    _contract_strip_recursiv!(right, layers)
-    _contract_strip_recursiv!(left, layers; right_to_left=false)
-    return right, left
-end
-
-function get_all_4b_envs(peps::AbstractPEPS, env_top::Vector{Environment}, env_down::Vector{Environment}, S::Matrix{Int64}, all_4b_envs_r::Array{ITensor}=Array{ITensor}(undef, size(peps, 1)-1, size(peps, 2)-1), all_4b_envs_l::Array{ITensor}=Array{ITensor}(undef, size(peps, 1)-1, size(peps, 2)-1))
-    for i in 1:size(peps, 1)-1
-        view_r = @view all_4b_envs_r[i, :]
-        view_l = @view all_4b_envs_l[i, :]
-        get_4b_envs!(peps, env_top, env_down, S, i, view_r, view_l)
-    end
-    return all_4b_envs_r, all_4b_envs_l
-end
-
-function get_4b_envs(peps::AbstractPEPS, env_top::Vector{Environment}, env_down::Vector{Environment}, S::Matrix{Int64}, i::Int64, fourb_envs_r=Matrix{ITensor}(undef, size(peps, 2)-1), fourb_envs_l=Matrix{ITensor}(undef, size(peps, 2)-1))
-    get_4b_envs!(peps, env_top, env_down,S,i,fourb_envs_r, fourb_envs_l)
-    return fourb_envs
-end
-
-function get_4b_envs!(peps::AbstractPEPS, env_top::Vector{Environment}, env_down::Vector{Environment}, S::Matrix{Int64}, i::Int64, fourb_envs_r, fourb_envs_l)
-    peps_i = get_projected(peps, S, i, :)  
-    peps_j = get_projected(peps, S, i+1, :)
-
-    if size(peps, 1) == 2
-        # two-row lattice: the row pair covers the whole lattice, no environment above or below
-        contract_recursiv!(fourb_envs_r, peps_i, peps_j)
-        contract_recursiv!(fourb_envs_l, peps_i, peps_j, right_to_left=false)
-    elseif i == 1
-        contract_recursiv!(fourb_envs_r, peps_i, peps_j, c=env_down[end-1].env)
-        contract_recursiv!(fourb_envs_l, peps_i, peps_j, c=env_down[end-1].env, right_to_left=false)
-    elseif i == size(peps, 1)-1
-        contract_recursiv!(fourb_envs_r, env_top[end-1].env, peps_i, c=peps_j)
-        contract_recursiv!(fourb_envs_l, env_top[end-1].env, peps_i, c=peps_j, right_to_left=false)
-    else
-        contract_recursiv!(fourb_envs_r, env_top[i-1].env, peps_i, c=peps_j, d=env_down[end-i].env)
-        contract_recursiv!(fourb_envs_l, env_top[i-1].env, peps_i, c=peps_j, d=env_down[end-i].env, right_to_left=false)
-    end
+    return reshape(X, far, :) * transpose(reshape(below, size(below, 1), :))
 end

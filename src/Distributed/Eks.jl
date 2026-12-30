@@ -27,24 +27,22 @@ end
 function generate_Eks_singlethread(peps::AbstractPEPS, ham_op::TensorOperatorSum; timer=TimerOutput(), trial_state::AbstractTrialState=IdentityState(dim(siteinds(peps)[1])), kwargs...)
     function Eks_(Θ::Vector{T}, sample_nr::Integer; kwargs2...) where T
         # Merge any new keyword arguments
-        if length(kwargs2) > 0
-            kwargs_new = Dict{Symbol,Any}()
-            kwargs_merged = merge(kwargs_new, kwargs, kwargs2)
-            kwargs = kwargs_merged
-        end
+        kwargs_merged = merge(Dict{Symbol,Any}(), kwargs, kwargs2)
         # Write the parameters into the PEPS
         no_write = false
-        if haskey(kwargs, :no_write)
-            no_write = pop!(kwargs, :no_write)
+        if haskey(kwargs_merged, :no_write)
+            no_write = pop!(kwargs_merged, :no_write)
         end
 
         if !no_write
             write!(peps, Θ)
+            length(Θ) > length(peps) && write!(trial_state, Θ[length(peps)+1:end]) # Θ can also hold the parameters of the trial state so write them as well
         end
         # Update the double-layer environment once per call
         @timeit timer "double_layer_envs" update_double_layer_envs!(peps)
 
-        return Eks_singlethread(peps, ham_op, sample_nr; timer=timer, trial_state=trial_state, kwargs...)
+        prepare_sampling!(trial_state, peps) # once per call: the trial state builds its proposal for the new parameters
+        return Eks_singlethread(peps, ham_op, sample_nr; timer=timer, trial_state=trial_state, kwargs_merged...)
     end
     return Eks_
 end
@@ -79,24 +77,22 @@ end
 
 function generate_Eks_threaded(peps::AbstractPEPS, ham_op::TensorOperatorSum; timer=TimerOutput(), trial_state::AbstractTrialState=IdentityState(dim(siteinds(peps)[1])), kwargs...)
     function Eks_(Θ::Vector{T}, sample_nr::Integer; reset_double_layer=true, kwargs2...) where T
-        if length(kwargs2) > 0
-            kwargs_merged = merge(kwargs, kwargs2)
-            kwargs = kwargs_merged
-        end
-        kwargs = Dict(kwargs)
+        kwargs_merged = merge(Dict{Symbol,Any}(), kwargs, kwargs2)
         no_write = false
-        if haskey(kwargs, :no_write)
-            no_write = pop!(kwargs, :no_write)
+        if haskey(kwargs_merged, :no_write)
+            no_write = pop!(kwargs_merged, :no_write)
         end
 
         if !no_write
             write!(peps, Θ; reset_double_layer)
+            length(Θ) > length(peps) && write!(trial_state, Θ[length(peps)+1:end]) # Θ can also hold the parameters of the trial state so write them as well
         end
 
         if reset_double_layer
             @timeit timer "double_layer_envs" update_double_layer_envs!(peps)
         end
-        return Eks_threaded(peps, ham_op, sample_nr; timer=timer, trial_state=trial_state, kwargs...)
+        prepare_sampling!(trial_state, peps) # once per call: the trial state builds its proposal for the new parameters
+        return Eks_threaded(peps, ham_op, sample_nr; timer=timer, trial_state=trial_state, kwargs_merged...)
     end
     return Eks_
 end
@@ -122,7 +118,7 @@ function Eks_threaded(peps, ham_op, sample_nr; importance_weights=true, seed=not
     max_bonds   = Matrix{Int}(undef, k, nr_threads)
 
     seed = rand(UInt)
-    Threads.@threads for i in 1:nr_threads
+    foreach_thread(nr_threads) do i
         Random.seed!(seed + i)
         for j in 1:k
             Eks[j, i], logψs[j, i], samples[j, i], logpcs[j, i], max_bonds[j, i] = Ek(peps, ham_op; trial_state=trial_state, kwargs...)
@@ -140,7 +136,7 @@ function Eks_threaded(peps, ham_op, sample_nr; importance_weights=true, seed=not
     if importance_weights
         weights = compute_importance_weights(logψs, logpcs)
     else
-        weights = logpcs
+        weights = ones(length(logpcs))
     end
 
     return Dict(
@@ -148,6 +144,7 @@ function Eks_threaded(peps, ham_op, sample_nr; importance_weights=true, seed=not
         :logψs => logψs,
         :samples => samples,
         :weights => weights,
+        :logpcs => logpcs,
         :max_bond => max_bonds
     )
 end
@@ -158,24 +155,19 @@ end
 
 function generate_Eks_multiproc(peps::AbstractPEPS, ham_op::TensorOperatorSum; timer=TimerOutput(), threaded=true, trial_state::AbstractTrialState=IdentityState(dim(siteinds(peps)[1])), kwargs...)
     function Eks_(Θ::Vector{T}, sample_nr::Integer; kwargs2...) where T
-        if length(kwargs2) > 0
-            kwargs_merged = merge(kwargs, kwargs2)
-            kwargs = kwargs_merged
-        end
-
+        write!(peps, Θ)
+        length(Θ) > length(peps) && write!(trial_state, Θ[length(peps)+1:end]) # Θ can also hold the parameters of the trial state so write them as well
         @timeit timer "double_layer_envs" update_double_layer_envs!(peps)        
-        return @timeit timer "Eks_multiproc" Eks_multiproc(peps, ham_op, sample_nr; timer, trial_state=trial_state, kwargs...)
+        prepare_sampling!(trial_state, peps) # once per call: the trial state builds its proposal for the new parameters
+        return @timeit timer "Eks_multiproc" Eks_multiproc(peps, ham_op, sample_nr; timer, trial_state=trial_state, kwargs..., kwargs2...)
     end
     function Eks_(peps_::Parameters{<:AbstractPEPS}, sample_nr::Integer; kwargs2...)
         peps_ = peps_.obj
         if getfield(peps_, :double_layer_envs) === nothing
-            update_double_layer_envs!(peps)
+            update_double_layer_envs!(peps_)
         end
-        if length(kwargs2) > 0
-            kwargs_merged = merge(kwargs, kwargs2)
-            kwargs = kwargs_merged
-        end
-        return @timeit timer "Eks_multiproc" Eks_multiproc(peps_, ham_op, sample_nr; timer, trial_state=trial_state, kwargs...)
+        prepare_sampling!(trial_state, peps_) # once per call: the trial state builds its proposal for the new parameters
+        return @timeit timer "Eks_multiproc" Eks_multiproc(peps_, ham_op, sample_nr; timer, trial_state=trial_state, kwargs..., kwargs2...)
     end
 
     return Eks_
@@ -222,7 +214,7 @@ function Eks_multiproc(peps, ham_op, sample_nr; trial_state::AbstractTrialState=
         Eks[i1:i2]       = out_dict[:Eks]
         logψs[i1:i2]     = out_dict[:logψs]
         samples[i1:i2]   = out_dict[:samples]
-        logpcs[i1:i2]    = out_dict[:weights]
+        logpcs[i1:i2]    = out_dict[:logpcs]
         max_bonds[i1:i2] = out_dict[:max_bond]
     end
 
@@ -230,7 +222,7 @@ function Eks_multiproc(peps, ham_op, sample_nr; trial_state::AbstractTrialState=
     if importance_weights
         weights = compute_importance_weights(logψs, logpcs)
     else
-        weights = logpcs
+        weights = ones(length(logpcs))
     end
 
     return Dict(
@@ -238,6 +230,7 @@ function Eks_multiproc(peps, ham_op, sample_nr; trial_state::AbstractTrialState=
         :logψs => logψs,
         :samples => samples,
         :weights => weights,
+        :logpcs => logpcs,
         :max_bond => max_bonds
     )
 end

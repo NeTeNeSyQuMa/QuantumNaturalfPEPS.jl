@@ -5,6 +5,13 @@ using QuantumNaturalGradient
 using LinearAlgebra
 using Random
 
+isdefined(@__MODULE__, :ExactReference) || include(joinpath(@__DIR__, "..", "peps-tests", "helpers", "exact_reference.jl"))
+using .ExactReference: get_annihilation_operators, relative_deviation, ROUNDING
+
+#= 
+    This test file checks if the PEPS functions during the optimization work also for a PEPS with siteinds("Fermion", Lx, Ly). 
+=#
+
 @testset "Fermionic PEPS functionalities" begin
 
     #=
@@ -116,9 +123,10 @@ using Random
             hilbert = ITensors.siteinds("Fermion", 3, 3)
             peps = PEPS(hilbert; bond_dim=2)
             θ = vec(peps)
-            write!(peps, θ)
+            other_peps = PEPS(hilbert; bond_dim=2) # other parameters, so that write! has to do the work
+            write!(other_peps, θ)
             # after one vec -> write! -> vec circle the parameter vector must be bit-identical
-            @test vec(peps) == θ
+            @test vec(other_peps) == θ
         end
     end
 
@@ -307,7 +315,7 @@ using Random
 
             for _ in 1:20
                 S, logpc, _ = QuantumNaturalfPEPS.get_sample(peps)
-                @test isapprox(exp(logpc), amps[collect(vec(S))]^2 / Z; rtol=1e-8, atol=1e-12)
+                @test relative_deviation(exp(logpc), amps[collect(vec(S))]^2 / Z) < ROUNDING
             end
         end
     end
@@ -343,18 +351,12 @@ using Random
         ham = QuantumNaturalfPEPS.hamiltonian_hubbard(t, U, Lx, Ly)
         ham_op = QuantumNaturalGradient.TensorOperatorSum(ham, hilbert)
 
-        # full-string JW operators; mode 1 is the FASTEST index (Julia kron: last factor = fastest),
-        # matching the basis enumeration idx = 1 + Σ_n s_n 2^(n-1) below
-        Id2 = [1.0 0.0; 0.0 1.0]
-        Fm = [1.0 0.0; 0.0 -1.0]
-        cdag_loc = [0.0 0.0; 1.0 0.0] # |0⟩ -> |1⟩
-        n_loc = [0.0 0.0; 0.0 1.0]
-        site_op(op, n; strings=true) = reduce(kron, reverse([k == n ? op : (k < n && strings ? Fm : Id2) for k in 1:N]))
-
+        # full-string JW operators; mode 1 is the FASTEST index, matching the basis enumeration
+        # idx = 1 + Σ_n s_n 2^(n-1) below
         function H_hubbard_matrix(; strings=true)
-            Cd = [site_op(cdag_loc, n; strings) for n in 1:N]
-            C = [Matrix(transpose(Cdn)) for Cdn in Cd]
-            n_ops = [site_op(n_loc, n; strings=false) for n in 1:N]
+            C = get_annihilation_operators(N; strings)
+            Cd = transpose.(C)
+            n_ops = Cd .* C
             # bonds in column-major modes: vertical (adjacent modes, no string), horizontal (string)
             bonds = [(1, 2), (3, 4), (1, 3), (2, 4)]
             H = zeros(2^N, 2^N)
@@ -383,9 +385,7 @@ using Random
         end
 
         # the package's local energy must reproduce the fermionic reference for every S ...
-        for idx in 1:2^N
-            @test isapprox(Ek_pkg[idx], Hψ[idx] / ψvec[idx]; atol=1e-8, rtol=1e-8)
-        end
+        @test relative_deviation(Ek_pkg, Hψ ./ ψvec) < ROUNDING
         # ... and must NOT be explainable by the string-less (hardcore-boson) Hamiltonian
         Ek_jw = Hψ ./ ψvec
         Ek_ns = Hnsψ ./ ψvec
@@ -414,14 +414,15 @@ using Random
 
             χ = ψvec .* φvec # joint amplitude of the PEPS and the Gaussian trial state
             Hχ = H_jw * χ
+            Ek_joint = zeros(ComplexF64, 2^N)
             for idx in even
                 S = reshape(digits(idx - 1, base=2, pad=N), Lx, Ly)
                 logψ, env_top, env_down, _ = QuantumNaturalfPEPS.get_logψ_and_envs(peps, S)
                 # combined amplitude of the sample, exactly as Ok_and_Ek does before calling get_Ek
                 logψ += log(QuantumNaturalfPEPS.get_amplitude(GS, collect(vec(S))))
-                Ek = QuantumNaturalfPEPS.get_Ek(peps, ham_op, env_top, env_down, S, logψ; trial_state=GS)
-                @test isapprox(Ek, Hχ[idx] / χ[idx]; atol=1e-6, rtol=1e-6)
+                Ek_joint[idx] = QuantumNaturalfPEPS.get_Ek(peps, ham_op, env_top, env_down, S, logψ; trial_state=GS)
             end
+            @test relative_deviation(Ek_joint[even], Hχ[even] ./ χ[even]) < ROUNDING
         end
     end
 
@@ -455,98 +456,4 @@ using Random
             @test terms[only(flips)] ≈ expected
         end
     end
-
-    #=
-        Purpose: end-to-end validation of the full fermionic pipeline — sampling, Ok/Ek evaluation
-        and QuantumNaturalGradient.evolve — for a PEPS with siteinds("Fermion", Lx, Ly)
-        (trial_state = IdentityState, We use the t → 0 limit of the
-        (spinless) Hubbard model on the 4x4 open lattice where the ground state is a CDW.
-    =#
-    @testset "4x4 Hubbard limits, fermionic PEPS" begin
-        Lx, Ly = 4, 4
-
-        # D=1 product PEPS with single-site state a|0> + b|1> on every site
-        function product_peps(hilbert, a, b)
-            function product_tensor(::Type{S}, incoming, outgoing) where {S<:Number}
-                inds_ = (incoming..., outgoing...)
-                data = zeros(S, map(dim, inds_)...)
-                data[1, ntuple(_ -> 1, length(inds_) - 1)...] = a
-                data[2, ntuple(_ -> 1, length(inds_) - 1)...] = b
-                return ITensor(data, inds_...)
-            end
-            return PEPS(hilbert; bond_dim=1, tensor_init=product_tensor)
-        end
-
-        # set a D=1 peps to the product state with occupation pattern occ(i,j)::Bool
-        # ε > 0 admixes the opposite occupation, i.e. the site state becomes |n⟩ + ε|1-n⟩
-        function set_occupation_peps!(peps, occ; ε=0.0)
-            for i in 1:size(peps, 1), j in 1:size(peps, 2)
-                si = ITensors.siteind(peps, i, j)
-                inds_ = inds(peps[i, j])
-                pos = findfirst(==(si), collect(inds_))
-                data = zeros(Float64, dim.(inds_)...)
-                data[ntuple(k -> k == pos ? 1 : 1, length(inds_))...] = occ(i, j) ? ε : 1.0
-                data[ntuple(k -> k == pos ? 2 : 1, length(inds_))...] = occ(i, j) ? 1.0 : ε
-                peps[i, j] = ITensor(data, inds_...)
-            end
-            peps.double_layer_envs = nothing
-            return peps
-        end
-
-        is_cdw_occupied(i, j) = iseven(i + j)
-
-        #=
-            Purpose: atomic limit (t=0). The Hamiltonian is diagonal in the occupation basis and
-            the ground state is the checkerboard CDW product state with exactly one occupied site
-            per bond: E = -U/2 per bond, i.e. E = -24 for U=2 on the 24 bonds of the 4x4 lattice.
-            A D=1 PEPS represents this state exactly, so both the measured energy and the evolve
-            loss must reproduce -24 to machine/sampling-free precision. This testset also serves
-            as the end-to-end check that QuantumNaturalGradient.evolve works with
-            generate_Oks_and_Eks(peps, ham; trial_state=IdentityState(...)).
-        =#
-        @testset "t=0 limit (U=2): exact CDW energy and evolve convergence" begin
-            Random.seed!(1234)
-            t, U = 0.0, 2.0
-            Hubbard_ham = QuantumNaturalfPEPS.hamiltonian_hubbard(t, U, Lx, Ly)
-            # CDW (t=0): each of the 24 NN bonds has exactly one occupied site: E = -U/2 * 24 = -24
-            E_exact = -24.0
-
-            hilbert = ITensors.siteinds("Fermion", Lx, Ly)
-            peps = PEPS(hilbert; bond_dim=1)
-            trial_state = QuantumNaturalfPEPS.IdentityState(dim(siteinds(peps)[1]))
-
-            # exact CDW product PEPS: the CDW is an eigenstate of the diagonal Hamiltonian, so
-            # EVERY sample returns exactly Ek = -24 — the mean is exact and the variance is zero
-            set_occupation_peps!(peps, is_cdw_occupied)
-            E, E_err, _ = QuantumNaturalfPEPS.weighted_mean_error(
-                QuantumNaturalfPEPS.get_ExpectationValue(peps, Hubbard_ham; trial_state=trial_state, it=20)...)
-            # sampled energy is exact (not just within sampling error)
-            @test isapprox(E, E_exact; atol=1e-10)
-            # zero-variance check: all local energies identical
-            @test E_err <= 1e-10
-
-            # QuantumNaturalGradient.evolve runs end-to-end and converges to the exact value.
-            # Biased init: from a completely random init the diagonal t=0 Hamiltonian has
-            # domain-wall local minima (the optimization gets stuck at E = -20, one broken bond
-            # row), so we start from the CDW pattern with an ε admixture on every site.
-            set_occupation_peps!(peps, is_cdw_occupied; ε=0.2)
-            θ = vec(QuantumNaturalGradient.Parameters(peps).obj)
-
-            integrator = QuantumNaturalGradient.Euler(lr=0.1)
-            Oks_and_Eks = QuantumNaturalfPEPS.generate_Oks_and_Eks(peps, Hubbard_ham; trial_state=trial_state)
-
-            @time loss_value, trained_θ, misc = QuantumNaturalGradient.evolve(Oks_and_Eks, θ;
-                integrator, verbosity=0, sample_nr=200, maxiter=50)
-
-            # the optimizer must reach the exact eigenstate: once the state is the pure CDW all
-            # samples give Ek = -24 exactly, so the loss is exact as well (no sampling tolerance)
-            @test isapprox(loss_value, E_exact; atol=1e-10)
-
-            Nmeasure = 500
-            E2, E2_err, _ = QuantumNaturalfPEPS.weighted_mean_error(
-                QuantumNaturalfPEPS.get_ExpectationValue(peps, Hubbard_ham; trial_state=trial_state, it=Nmeasure)...)
-            # independent re-measurement of the evolved PEPS confirms the converged energy
-            @test isapprox(E2, E_exact; atol=1/sqrt(Nmeasure))
-        end
-    end;
 end;

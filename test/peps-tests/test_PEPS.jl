@@ -2,6 +2,11 @@ using Test
 using ITensors, ITensorMPS
 using QuantumNaturalfPEPS
 
+#= 
+    This test file tests the PEPS helper functions such as writing and reading the tensors.
+    This also tests the site ordering convention.
+=#
+
 @testset "PEPS structure and helper functions" begin
 
     @testset "PEPS ordering is column-major" begin
@@ -14,6 +19,11 @@ using QuantumNaturalfPEPS
         write!(peps, theta_vec)
 
         @test vec(peps) == theta_vec
+        # site (i, j) has the number n = i + (j-1)*Lx and holds the two entries 2n-1 and 2n
+        for i in 1:Lx, j in 1:Ly
+            n = i + (j - 1) * Lx
+            @test vec(Array(peps[i, j], siteind(peps, i, j), linkinds(peps, i, j)...)) == theta_vec[2n-1:2n]
+        end
     end
 
     @testset "Write a raw array into a local PEPS tensor with write_Tensor!" begin
@@ -52,6 +62,16 @@ using QuantumNaturalfPEPS
         @test peps[2, 1][site => 1, link => 2] == data[2, 1]
         @test peps[2, 1][site => 2, link => 1] == data[1, 2]
         @test peps[2, 1][site => 2, link => 2] == data[2, 2]
+    end
+
+    @testset "$name discards the double layer environments of the old tensors" for (name, change!) in (
+            ("set_params!", peps -> QuantumNaturalfPEPS.set_params!(peps, 2 .* QuantumNaturalfPEPS.all_params(peps))),
+            ("multiply_spectrum!", peps -> QuantumNaturalfPEPS.multiply_spectrum!(peps, [1.0, 0.5])),
+            ("split_merge!", QuantumNaturalfPEPS.split_merge!))
+        peps = PEPS(ITensors.siteinds("S=1/2", 2, 2); bond_dim=2)
+        QuantumNaturalfPEPS.update_double_layer_envs!(peps)
+        change!(peps)
+        @test getfield(peps, :double_layer_envs) === nothing # peps.double_layer_envs would build them again
     end
     
 end;
